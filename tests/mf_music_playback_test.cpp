@@ -37,6 +37,9 @@ constexpr uint32_t kEntries = 0x080A8D3C;
 constexpr uint32_t kHeaders = 0x08300000;
 constexpr uint32_t kInitTrack = 0x080045A8;
 constexpr uint32_t kUpdateAudio = 0x080047A8;
+constexpr uint32_t kTrackVolumePan = 0x0800491C;
+
+int always_active() { return 1; }
 constexpr uint32_t kPlayerTrack[8] = {0x03005530, 0x03005470, 0x030055B0, 0x03005430,
                                       0x030054F0, 0x030055F0, 0x030054B0, 0x03005570};
 constexpr uint32_t kPlayerVars[8] = {0x03003E10, 0x03004130, 0x03004450, 0x030044F0,
@@ -194,6 +197,17 @@ const char* mf_music_track_path(int index) {
     return g_paths[index].c_str();
 }
 
+int g_trim_volume[MF_MUSIC_TRACK_COUNT];
+int g_trim_loop_start_ms[MF_MUSIC_TRACK_COUNT];
+int g_trim_loop_end_ms[MF_MUSIC_TRACK_COUNT];
+void mf_music_track_trim(int index, int* volume, int* loop_start_ms,
+                         int* loop_end_ms) {
+    if (index < 0 || index >= MF_MUSIC_TRACK_COUNT) return;
+    if (volume) *volume = g_trim_volume[index];
+    if (loop_start_ms) *loop_start_ms = g_trim_loop_start_ms[index];
+    if (loop_end_ms) *loop_end_ms = g_trim_loop_end_ms[index];
+}
+
 int gba_mod_register_function_entry_plugin(const char*, uint32_t addr, int,
                                            GBAModFunctionEntryCallback cb) {
     g_hooks[addr] = cb;
@@ -212,6 +226,7 @@ int main(int argc, char** argv) {
     }
     const std::string song = argv[1];
     const std::string clip = argv[2];
+    for (int i = 0; i < MF_MUSIC_TRACK_COUNT; ++i) g_trim_volume[i] = 100;
     g_paths[kTitle] = song;
     g_paths[kItemJingle] = clip;
     g_paths[kPopup] = clip;
@@ -226,6 +241,12 @@ int main(int argc, char** argv) {
     play(0, kTitle);
     CHECK(wait_for_audio());
     CHECK(scale(0) == 0);
+    {
+        int ids[8] = {};
+        CHECK(mf_music_now_playing(ids, 8) == 8);
+        CHECK(ids[0] == kTitle);
+        CHECK(ids[1] == -1);
+    }
     CHECK(g_hook_enabled["mf-music-init-track"]);
     CHECK(g_hook_enabled["mf-music-update-audio"]);
 
@@ -240,6 +261,11 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 3; ++i) frame();
     CHECK(frame() == 0);
     CHECK(scale(0) == 0x40);
+    {
+        int ids[8] = {};
+        CHECK(mf_music_now_playing(ids, 8) == 8);
+        CHECK(ids[0] == kSector1);  // detected even without a replacement
+    }
 
     // 4. Item jingle via unk_38a8: player 0 stopped, player 1 plays 16 with
     //    queueFlags 0x80 (return to the room music), gMusicInfo still says
@@ -250,6 +276,11 @@ int main(int argc, char** argv) {
     w8(kPlayerTrack[1] + 0x28, 0x80);
     CHECK(wait_for_audio());
     CHECK(scale(1) == 0);
+    {
+        int ids[8] = {};
+        CHECK(mf_music_now_playing(ids, 8) == 8);
+        CHECK(ids[1] == kItemJingle);
+    }
     CHECK(!sent_to_end(1, kItemJingle));  // still playing: left alone
     const int jingle = audible_frames(60 * 20);
     std::printf("item jingle (once): %d frames\n", jingle);
@@ -322,6 +353,48 @@ int main(int argc, char** argv) {
     w8(kPlayerTrack[0], 0x02 | 0x08);
     w16(kPlayerTrack[0] + 0x06, 0);
     CHECK(frame() == 0);
+
+    // 11. Per-track trim volume 0: the replacement is still detected and
+    // the cartridge muted, but nothing is audible. Restoring it plays again.
+    g_trim_volume[kTitle] = 0;
+    play(0, kTitle);
+    for (int i = 0; i < 30; ++i) CHECK(frame() == 0);
+    CHECK(scale(0) == 0);
+    g_trim_volume[kTitle] = 100;
+    play(0, kTitle);
+    CHECK(wait_for_audio());
+
+    // 12. Netplay guard: the volume hook (solo-only levels) must not write
+    // guest RAM while a rollback session is active, and must scale again
+    // once solo play resumes.
+    mf_music_set_mix_volumes(50, 50);
+    const int bomb_player2 = group_of(kBombSet);
+    play(bomb_player2, kBombSet);
+    mf_music_netplay_begin(always_active);
+    {
+        const auto vhook = g_hooks.find(kTrackVolumePan);
+        CHECK(vhook != g_hooks.end());
+        if (vhook != g_hooks.end()) {
+            ArmCpuState cpu{};
+            cpu.R[0] = kPlayerVars[bomb_player2];
+            vhook->second(kTrackVolumePan, 1, &cpu);
+            CHECK(scale(bomb_player2) == 0x40);  // untouched in netplay
+        }
+    }
+    mf_music_netplay_end();
+    {
+        const auto vhook = g_hooks.find(kTrackVolumePan);
+        CHECK(vhook != g_hooks.end());
+        if (vhook != g_hooks.end()) {
+            ArmCpuState cpu{};
+            cpu.R[0] = kPlayerVars[bomb_player2];
+            vhook->second(kTrackVolumePan, 1, &cpu);
+            CHECK(scale(bomb_player2) == 0x20);  // solo: scaled by 50%
+            mf_music_set_mix_volumes(100, 100);
+            vhook->second(kTrackVolumePan, 1, &cpu);
+            CHECK(scale(bomb_player2) == 0x40);  // restored at 100
+        }
+    }
 
     if (g_failures) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);

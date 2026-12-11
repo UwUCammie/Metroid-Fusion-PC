@@ -161,6 +161,8 @@ void set_sax_choice(int value) {
 }
 int get_sax_monitor() { return read_level("sax_monitor", 1) ? 1 : 0; }
 void set_sax_monitor(int value) { write_option("sax_monitor", value); }
+int get_sax_map_icon() { return read_level("sax_map_icon", 1) ? 1 : 0; }
+void set_sax_map_icon(int value) { write_option("sax_map_icon", value); }
 // The Infection dropdown: Off, Mild, Normal, Severe, Lethal (infection 0-4).
 constexpr const char* kInfectionChoices[] = {"Off", "Mild", "Normal", "Severe", "Lethal"};
 int get_infection() { return std::clamp(read_level("infection", 0), 0, 4); }
@@ -204,6 +206,8 @@ void set_coop_pickup_alerts(int value) {
 }
 int get_item_tracker() { return read_option("item_tracker") ? 1 : 0; }
 void set_item_tracker(int value) { write_option("item_tracker", value); }
+int get_record_replay() { return read_option_default("record_replay", true) ? 1 : 0; }
+void set_record_replay(int value) { write_option("record_replay", value); }
 int get_fast_doors() { return read_option("fast_doors") ? 1 : 0; }
 void set_fast_doors(int value) { write_option("fast_doors", value); }
 int get_fast_elevators() { return read_option("fast_elevators") ? 1 : 0; }
@@ -244,6 +248,8 @@ int get_reveal_blocks() { return read_option("reveal_blocks") ? 1 : 0; }
 void set_reveal_blocks(int value) { write_option("reveal_blocks", value); }
 int get_debug_menu() { return read_option("debug_menu") ? 1 : 0; }
 void set_debug_menu(int value) { write_option("debug_menu", value); }
+int get_warp_keeps_progress() { return read_option("warp_keeps_progress") ? 1 : 0; }
+void set_warp_keeps_progress(int value) { write_option("warp_keeps_progress", value); }
 
 // Difficulty for new files (difficulty 0-2) and the text language (language
 // 0-5, in kLanguageChoices order; mf_language.cpp maps it to the game's).
@@ -508,7 +514,9 @@ RecompLauncherCGameOption kOptions[] = {
         "and how fast and directly it comes for you. The radar is a heart "
         "monitor next to the minimap: green while it is far away or resting, "
         "turning yellow and then red as it closes in, with a faster and more "
-        "irregular beat. Made for randomizer runs. Single player only.",
+        "irregular beat. The map icon marks where it is on the pause screen "
+        "map with Samus's helmet from the file select screen (not while it "
+        "rests between hunts). Made for randomizer runs. Single player only.",
         get_sax_choice,
         set_sax_choice,
         kSaxChoices,
@@ -516,6 +524,10 @@ RecompLauncherCGameOption kOptions[] = {
         "Radar",
         get_sax_monitor,
         set_sax_monitor,
+        "Map icon",
+        get_sax_map_icon,
+        set_sax_map_icon,
+        1,
     },
     {
         "fusion.coop_pickup_notifications",
@@ -544,6 +556,10 @@ RecompLauncherCGameOption kOptions[] = {
         "Radar",
         get_infection_radar,
         set_infection_radar,
+        nullptr,
+        nullptr,
+        nullptr,
+        1,
     },
     {
         "fusion.item_tracker",
@@ -558,6 +574,18 @@ RecompLauncherCGameOption kOptions[] = {
         "player only.",
         get_item_tracker,
         set_item_tracker,
+    },
+    {
+        "fusion.record_replay",
+        "Record replay",
+        "Records Samus's route through the map while playing (also in the "
+        "in-game menu's Audio section). Export it any time from there, or "
+        "automatically when the ending starts: replays\\replay.html next "
+        "to the EXE opens in a browser as an animated replay of the run. "
+        "The trace resumes after quitting; Start new replay in the Audio "
+        "menu clears it for a fresh run. Single player only.",
+        get_record_replay,
+        set_record_replay,
     },
 };
 
@@ -600,6 +628,13 @@ const RecompLauncherCGameOption kCheats[] = {
      "turned on in the in-game menu (from the next pause). Single player "
      "only; needs Cheats on.",
      get_debug_menu, set_debug_menu},
+    {"fusion.warp_keeps_progress", "Warp keeps progress",
+     "Randomizer seeds: the pause menu's Warp to start takes you to the "
+     "starting room with your items, map and everything else since your last "
+     "save kept, instead of loading that save. Nothing is written to the "
+     "save file until you save; a Game Over still goes back to your last "
+     "save. Single player only; needs Cheats on.",
+     get_warp_keeps_progress, set_warp_keeps_progress},
 };
 
 }  // namespace

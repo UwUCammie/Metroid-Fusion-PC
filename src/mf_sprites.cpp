@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "common/launcher_gl.h"
+#include "common/launcher_ini.h"
 #include "mf_skin_pack.h"
 #include "recomp_launcher.h"
 
@@ -103,7 +104,8 @@ std::filesystem::path exe_dir() {
 
 // The Sprites page edits one character's pack at a time: Samus (samus.mfs) or
 // the SA-X enemy (sax.mfs, full-body packs only; without one the SA-X keeps
-// its vanilla sprite).
+// its vanilla sprite, or with the cartridge Samus look is drawn as the
+// cartridge Samus in SA-X colours).
 constexpr int kTargetSamus = 0, kTargetSaX = 1, kTargetCount = 2;
 int g_target = kTargetSamus;
 const char* pack_name(int target = g_target) {
@@ -111,6 +113,76 @@ const char* pack_name(int target = g_target) {
 }
 std::filesystem::path pack_path(int target) { return exe_dir() / pack_name(target); }
 std::filesystem::path pack_path() { return pack_path(g_target); }
+
+// Identity of a file's contents for caching: existence, size and mtime. The
+// Sprites page asks for pack/config/ROM state every frame; a stat is cheap
+// where re-reading (and re-parsing) whole files is not.
+struct FileStamp {
+    std::filesystem::file_time_type mtime{};
+    std::uintmax_t size = 0;
+    bool exists = false;
+    bool operator==(const FileStamp& o) const {
+        return exists == o.exists && mtime == o.mtime && size == o.size;
+    }
+    bool operator!=(const FileStamp& o) const { return !(*this == o); }
+};
+
+FileStamp file_stamp(const std::filesystem::path& path) {
+    FileStamp stamp;
+    std::error_code ec;
+    stamp.mtime = std::filesystem::last_write_time(path, ec);
+    if (ec) return stamp;
+    stamp.size = std::filesystem::file_size(path, ec);
+    if (ec) return FileStamp{};
+    stamp.exists = true;
+    return stamp;
+}
+
+// The SA-X's cartridge Samus look: config.ini [MetroidFusion]
+// sax_cartridge_look (off by default), read by the game at boot.
+constexpr const char* kSaxLookKey = "sax_cartridge_look";
+std::filesystem::path config_path() { return exe_dir() / "config.ini"; }
+// The look flag is asked for on UI frames; cache the parsed value against the
+// config file's stamp so those calls are a stat, not a re-read. look_set
+// re-primes the cache (a same-size edit can land within one mtime tick).
+bool g_sax_look_cached_value = false;
+FileStamp g_sax_look_cached_stamp{};
+bool g_sax_look_cache_valid = false;
+void prime_sax_look_cache(bool on) {
+    g_sax_look_cached_value = on;
+    g_sax_look_cached_stamp = file_stamp(config_path());
+    g_sax_look_cache_valid = true;
+}
+bool sax_cartridge_look() {
+    const FileStamp stamp = file_stamp(config_path());
+    if (g_sax_look_cache_valid && stamp == g_sax_look_cached_stamp)
+        return g_sax_look_cached_value;
+    std::ifstream f(config_path());
+    std::string line;
+    bool in_section = false;
+    auto trim = [](std::string s) {
+        const auto a = s.find_first_not_of(" \t\r\n");
+        const auto b = s.find_last_not_of(" \t\r\n");
+        return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+    };
+    while (std::getline(f, line)) {
+        if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF) line.erase(0, 3);
+        line = trim(line);
+        if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+        if (line[0] == '[') {
+            in_section = line == "[MetroidFusion]";
+            continue;
+        }
+        const auto eq = line.find('=');
+        if (in_section && eq != std::string::npos && trim(line.substr(0, eq)) == kSaxLookKey) {
+            const bool on = trim(line.substr(eq + 1)) == "1";
+            prime_sax_look_cache(on);
+            return on;
+        }
+    }
+    prime_sax_look_cache(false);
+    return false;
+}
 
 std::filesystem::path find_resource(const char* relative) {
     std::error_code ec;
@@ -458,6 +530,11 @@ void backup_existing_pack() {
                                ec);
 }
 
+// Defined with the pack cache below. Every write path here calls it after
+// replacing the pack: a same-size rewrite through a temp file can land on
+// the same mtime tick, which would otherwise leave the cache stale.
+void invalidate_pack_cache(int target);
+
 bool install_pack_file(const std::filesystem::path& source,
                        std::string& error) {
     std::error_code ec;
@@ -470,27 +547,34 @@ bool install_pack_file(const std::filesystem::path& source,
         error = "the selected pack is empty or larger than 4 MiB";
         return false;
     }
-    std::ifstream f(source, std::ios::binary);
-    char magic[4] = {};
-    f.read(magic, sizeof(magic));
-    if (std::memcmp(magic, "MFS1", 4) != 0 &&
-        std::memcmp(magic, "MFS2", 4) != 0 &&
-        std::memcmp(magic, "MFS3", 4) != 0 &&
-        std::memcmp(magic, "MFS4", 4) != 0) {
-        error = "the selected file is not an MFS1/MFS2/MFS3/MFS4 pack";
+    // Validate with the game's own loader before installing: a pack that
+    // only has the right magic would otherwise install "successfully" and
+    // then be silently ignored at boot.
+    std::ifstream in(source, std::ios::binary);
+    const std::string bytes((std::istreambuf_iterator<char>(in)),
+                            std::istreambuf_iterator<char>());
+    if (bytes.size() != size) {
+        error = "could not read the selected pack";
         return false;
     }
-    if (g_target == kTargetSaX) {
+    MfSkinPack pack;
+    if (!pack.load(bytes) || pack.empty()) {
+        error = "the selected file is not a valid MFS1/MFS2/MFS3/MFS4 pack";
+        return false;
+    }
+    if (g_target == kTargetSaX && !pack.has_frames()) {
         // The SA-X has no tile layer to recolour: only full-body art applies
         // (its colours are edited on this page).
-        std::ifstream in(source, std::ios::binary);
-        const std::string bytes((std::istreambuf_iterator<char>(in)),
-                                std::istreambuf_iterator<char>());
-        MfSkinPack pack;
-        if (!pack.load(bytes) || !pack.has_frames()) {
-            error = "the SA-X needs a full-body (MFS3/MFS4) pack";
-            return false;
-        }
+        error = "the SA-X needs a full-body (MFS3/MFS4) pack";
+        return false;
+    }
+    {
+        // Browsing to the already-installed pack must not copy it onto
+        // itself (that can truncate it on some platforms).
+        std::error_code eq_ec;
+        if (std::filesystem::exists(pack_path(), eq_ec) &&
+            std::filesystem::equivalent(source, pack_path(), eq_ec))
+            return true;
     }
     backup_existing_pack();
     std::filesystem::copy_file(source, pack_path(),
@@ -500,6 +584,7 @@ bool install_pack_file(const std::filesystem::path& source,
         error = std::string("could not write ") + pack_name() + " next to the EXE";
         return false;
     }
+    invalidate_pack_cache(g_target);
     return true;
 }
 
@@ -727,47 +812,13 @@ bool make_rom_template(const std::filesystem::path& rom,
 struct SplitPack;
 bool read_file(const std::filesystem::path& path, std::string& out);
 bool split_pack(const std::string& b, SplitPack& out);
-bool pack_is_colours_only(const std::filesystem::path& path);
 
-int pack_status(char* out, size_t cap, int target = g_target) {
-    if (!out || cap == 0) return 0;
-    std::error_code ec;
-    const auto path = pack_path(target);
-    const char* name = pack_name(target);
-    if (!std::filesystem::exists(path, ec)) {
-        std::snprintf(out, cap, target == kTargetSaX ? "Cartridge Samus sprite (no %s)"
-                                                     : "Cartridge sprites (no %s)", name);
-        return 0;
-    }
-    char magic[4] = {};
-    int scale = 1;
-    {
-        std::ifstream f(path, std::ios::binary);
-        f.read(magic, sizeof(magic));
-        if (std::memcmp(magic, "MFS2", 4) == 0 ||
-            std::memcmp(magic, "MFS3", 4) == 0 ||
-            std::memcmp(magic, "MFS4", 4) == 0) {
-            unsigned char s = 0;
-            f.read(reinterpret_cast<char*>(&s), 1);
-            if (s >= 1 && s <= 4) scale = s;
-        }
-    }
-    if (pack_is_colours_only(path)) {
-        std::snprintf(out, cap, "%s · suit colours only", name);
-        return 1;
-    }
-    const auto size = std::filesystem::file_size(path, ec);
-    std::snprintf(out, cap, "%s · %s · %dx · %.0f KB", name,
-                  (std::memcmp(magic, "MFS3", 4) == 0 || std::memcmp(magic, "MFS4", 4) == 0)
-                      ? "full-body"
-                      : (std::memcmp(magic, "MFS2", 4) == 0 ? "tile atlas"
-                                                             : "tile atlas"),
-                  scale, size / 1024.0);
-    return 1;
-}
+// Defined with the pack cache below; the modal asks for the status line
+// every frame, so it must not re-read the pack from disk to answer.
+int pack_status(char* out, size_t cap, int target);
 
 int status_cb(void*, char* out, size_t cap) {
-    return pack_status(out, cap);
+    return pack_status(out, cap, g_target);
 }
 
 int install_cb(void*, const char* path) {
@@ -780,6 +831,7 @@ void clear_cb(void*) {
     backup_existing_pack();
     std::error_code ec;
     std::filesystem::remove(pack_path(), ec);
+    invalidate_pack_cache(g_target);
 }
 
 int build_cb(void*, const char* sheet, const char* palettes, char* out,
@@ -791,7 +843,7 @@ int build_cb(void*, const char* sheet, const char* palettes, char* out,
         return 0;
     }
     if (!sheet || !sheet[0]) {
-        std::snprintf(out, cap, "Choose a 24-bit BMP sprite atlas first.");
+        std::snprintf(out, cap, "Choose a tile atlas image (BMP/PNG/JPEG) first.");
         return 0;
     }
     Layout layout;
@@ -826,6 +878,22 @@ int build_cb(void*, const char* sheet, const char* palettes, char* out,
         std::snprintf(out, cap, "%s", error.c_str());
         return 0;
     }
+    {
+        // Same guard as palette saves: never replace a working pack with
+        // one the game would reject at boot.
+        std::ifstream in(temp, std::ios::binary);
+        const std::string bytes((std::istreambuf_iterator<char>(in)),
+                                std::istreambuf_iterator<char>());
+        MfSkinPack check;
+        if (!check.load(bytes) || check.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(temp, ec);
+            std::snprintf(out, cap,
+                          "The compiled pack did not validate, so samus.mfs "
+                          "was left as it was.");
+            return 0;
+        }
+    }
     backup_existing_pack();
     std::error_code ec;
     std::filesystem::rename(temp, pack_path(), ec);
@@ -838,6 +906,7 @@ int build_cb(void*, const char* sheet, const char* palettes, char* out,
         std::snprintf(out, cap, "Could not replace samus.mfs.");
         return 0;
     }
+    invalidate_pack_cache(kTargetSamus);
     std::snprintf(out, cap, "Built samus.mfs (%dx, %zu palette banks).", scale,
                   palette_records.size());
     return 1;
@@ -955,14 +1024,83 @@ bool split_pack(const std::string& b, SplitPack& out) {
     return true;
 }
 
-bool pack_is_colours_only(const std::filesystem::path& path) {
+// The installed pack, parsed once per on-disk version. The Sprites page
+// asks which pack is installed (and whether it has frames / colours-only
+// records) on every frame; without this each ask re-read the whole pack
+// (up to 4 MiB) and re-split every record. Keyed by the file's stamp, so
+// installs, builds and palette saves are picked up automatically.
+struct PackState {
+    bool checked = false;
+    bool exists = false;
+    bool valid = false;
+    bool colours_only = false;
+    FileStamp stamp{};
+    MfSkinPack pack;
+    SplitPack split;
+    bool split_ok = false;
+};
+
+PackState g_pack_states[kTargetCount];
+// Bumped on every pack write path so pose previews (keyed by file stamps,
+// which can collide on a same-tick rewrite) never serve stale art.
+int g_pack_epoch = 0;
+
+void invalidate_pack_cache(int target) {
+    if (target < 0 || target >= kTargetCount) return;
+    g_pack_states[target].checked = false;
+    ++g_pack_epoch;
+}
+
+const PackState& refreshed_pack_state(int target) {
+    PackState& state = g_pack_states[target];
+    const auto path = pack_path(target);
+    const FileStamp stamp = file_stamp(path);
+    if (state.checked && state.exists == stamp.exists &&
+        (!stamp.exists || stamp == state.stamp))
+        return state;
+    state = PackState{};
+    state.checked = true;
+    state.exists = stamp.exists;
+    state.stamp = stamp;
+    if (!stamp.exists) return state;
     std::string bytes;
-    SplitPack pack;
-    if (!read_file(path, bytes) || !split_pack(bytes, pack) || pack.has_frames)
-        return false;
-    for (const auto& r : pack.records)
-        if (!(r.first & 0x80000000u)) return false;
-    return !pack.records.empty();
+    if (!read_file(path, bytes)) return state;
+    state.valid = state.pack.load(bytes) && !state.pack.empty();
+    state.split_ok = split_pack(bytes, state.split);
+    if (state.split_ok && !state.split.has_frames &&
+        !state.split.records.empty()) {
+        state.colours_only = true;
+        for (const auto& r : state.split.records)
+            if (!(r.first & 0x80000000u)) state.colours_only = false;
+    }
+    return state;
+}
+
+int pack_status(char* out, size_t cap, int target) {
+    if (!out || cap == 0) return 0;
+    const char* name = pack_name(target);
+    const PackState& state = refreshed_pack_state(target);
+    if (!state.exists) {
+        if (target == kTargetSaX)
+            std::snprintf(out, cap, sax_cartridge_look() ? "Cartridge Samus in SA-X colours (no %s)"
+                                                         : "Vanilla SA-X sprite (no %s)", name);
+        else
+            std::snprintf(out, cap, "Cartridge sprites (no %s)", name);
+        return 0;
+    }
+    if (!state.valid) {
+        std::snprintf(out, cap, "%s could not be read (using the cartridge sprites)", name);
+        return 0;
+    }
+    if (state.colours_only) {
+        std::snprintf(out, cap, "%s · suit colours only", name);
+        return 1;
+    }
+    std::snprintf(out, cap, "%s · %s · %dx · %.0f KB", name,
+                  state.pack.has_frames() ? "full-body" : "tile atlas",
+                  state.pack.scale(),
+                  static_cast<double>(state.stamp.size) / 1024.0);
+    return 1;
 }
 
 void default_bank(int bank, std::uint16_t out[16]) {
@@ -973,9 +1111,15 @@ void default_bank(int bank, std::uint16_t out[16]) {
     }
 }
 
+const MfSkinPack& load_pack(int target);
+
 // The suit banks the page edits: Samus's four, or the SA-X's own one (the
-// Samus-layout SA-X bank its full-body art is drawn in).
-int bank_count() { return g_target == kTargetSaX ? 1 : 4; }
+// Samus-layout SA-X bank its full-body art or cartridge Samus look is drawn
+// in). The vanilla SA-X sprite has no suit bank to edit.
+int bank_count() {
+    if (g_target != kTargetSaX) return 4;
+    return sax_cartridge_look() || load_pack(kTargetSaX).has_frames() ? 1 : 0;
+}
 int suit_of(int bank) {
     if (bank < 0 || bank >= bank_count()) return -1;
     return g_target == kTargetSaX ? 3 : bank;
@@ -996,11 +1140,10 @@ int palette_get_cb(void*, int page_bank, std::uint16_t out[16]) {
     const int bank = suit_of(page_bank);
     if (bank < 0 || !out) return 0;
     default_bank(bank, out);
-    std::string bytes;
-    SplitPack pack;
-    if (read_file(pack_path(), bytes) && split_pack(bytes, pack)) {
-        const auto it = pack.records.find(0x80000000u | kSuitBanks[bank]);
-        if (it != pack.records.end())
+    const PackState& state = refreshed_pack_state(g_target);
+    if (state.split_ok) {
+        const auto it = state.split.records.find(0x80000000u | kSuitBanks[bank]);
+        if (it != state.split.records.end())
             for (int i = 0; i < 16; ++i) out[i] = rd16(it->second, i * 2u) & 0x7fff;
     }
     return 1;
@@ -1047,6 +1190,7 @@ int palette_save_cb(void*, const std::uint16_t* banks, char* status, size_t cap)
             backup_existing_pack();
             std::filesystem::remove(path, ec);
         }
+        invalidate_pack_cache(g_target);
         say("Saved. All suits use the cartridge colours.");
         return 1;
     }
@@ -1085,6 +1229,7 @@ int palette_save_cb(void*, const std::uint16_t* banks, char* status, size_t cap)
         say(("Could not replace " + name + ".").c_str());
         return 0;
     }
+    invalidate_pack_cache(g_target);
     say(("Saved to " + name + ". The colours apply on the next PLAY.").c_str());
     return 1;
 }
@@ -1133,10 +1278,13 @@ const char* pose_name_cb(void*, int pose) {
 
 const std::string& cached_rom(const char* rom_path) {
     static std::string rom_cache_path;
+    static FileStamp rom_stamp;
     static std::string rom;
-    if (rom_cache_path != rom_path) {
+    const FileStamp stamp = file_stamp(rom_path);
+    if (rom_cache_path != rom_path || stamp != rom_stamp) {
         rom.clear();
         rom_cache_path = rom_path;
+        rom_stamp = stamp;
         std::ifstream f(rom_path, std::ios::binary | std::ios::ate);
         const std::streamoff size = f ? static_cast<std::streamoff>(f.tellg()) : -1;
         if (size > 0 && size <= 32 * 1024 * 1024) {
@@ -1232,11 +1380,8 @@ struct PoseCanvas {
     }
 };
 
-MfSkinPack load_pack(int target) {
-    MfSkinPack pack;
-    std::string bytes;
-    if (read_file(pack_path(target), bytes)) pack.load(bytes);
-    return pack;
+const MfSkinPack& load_pack(int target) {
+    return refreshed_pack_state(target).pack;
 }
 
 // Draws a pose as palette indices, cropped to the sprite. A full-body pack's
@@ -1252,7 +1397,7 @@ int render_pose(const char* rom_path, int pose, unsigned char* out, size_t cap,
     if (!in_rom(p.body_oam, 2) || static_cast<std::uint8_t>(rom[p.body_oam]) == 0 ||
         static_cast<std::uint8_t>(rom[p.body_oam]) > 32)
         return 0;
-    const MfSkinPack pack = load_pack(kTargetSamus);
+    const MfSkinPack& pack = load_pack(kTargetSamus);
     MfSkinPack::ResolvedFrame full{};
     const bool has_full = pack.has_frames() &&
                           pack.find_frame(p.body_oam, full, p.body_gfx, p.legs_gfx) &&
@@ -1276,15 +1421,35 @@ int render_pose(const char* rom_path, int pose, unsigned char* out, size_t cap,
     return canvas.crop(out, cap, out_w, out_h, out_scale);
 }
 
-// The SA-X: its pack's art for the frame, else the cartridge Samus frame the
-// game draws it as (both in the SA-X suit bank's colour indices).
+// The vanilla SA-X frame from the ROM: its top and bottom gfx rows load at OBJ
+// tiles 0x200/0x220 (the tiles its OAM lists use), in its own palette.
+constexpr std::uint16_t kVanillaSaxPalette[16] = {
+    0x42c0, 0x1405, 0x579f, 0x3be0, 0x21a8, 0x00bc, 0x0074, 0x000d,
+    0x031f, 0x01de, 0x00d3, 0x0252, 0x0108, 0x5314, 0x4290, 0x1104,
+};
+int render_vanilla_sax_pose(const std::string& rom, const SaxPose& p, unsigned char* out,
+                            size_t cap, int* out_w, int* out_h, int* out_scale) {
+    const std::size_t top = static_cast<std::uint8_t>(rom[p.gfx - 2]) * 32u;
+    const std::size_t bottom = static_cast<std::uint8_t>(rom[p.gfx - 1]) * 32u;
+    if (top > 32 * 32u || bottom > 32 * 32u || p.gfx + top + bottom > rom.size()) return 0;
+    std::vector<std::uint8_t> vram(0x240u * 32u, 0);
+    std::copy_n(rom.data() + p.gfx, top, vram.data() + 0x200u * 32u);
+    std::copy_n(rom.data() + p.gfx + top, bottom, vram.data() + 0x220u * 32u);
+    PoseCanvas canvas(1);
+    canvas.draw_oam(rom, p.oam, vram.data(), vram.size());
+    return canvas.crop(out, cap, out_w, out_h, out_scale);
+}
+
+// The SA-X: its pack's art for the frame, else (with the cartridge Samus
+// look) the cartridge Samus frame the game draws it as, both in the SA-X suit
+// bank's colour indices; else its vanilla sprite.
 int render_sax_pose(const char* rom_path, int pose, unsigned char* out, size_t cap,
                     int* out_w, int* out_h, int* out_scale) {
     if (pose < 0 || pose >= kPoseCount || !rom_path || !rom_path[0] || !out) return 0;
     const std::string& rom = cached_rom(rom_path);
     const SaxPose& p = kSaxPoses[pose];
     if (p.gfx < 2 || p.oam + 2 > rom.size()) return 0;
-    const MfSkinPack pack = load_pack(kTargetSaX);
+    const MfSkinPack& pack = load_pack(kTargetSaX);
     MfSkinPack::ResolvedFrame full{};
     if (mf_sax_resolve_frame(pack, p.oam, p.gfx, false, full) && full.pixels_4bpp &&
         full.width && full.height) {
@@ -1292,6 +1457,8 @@ int render_sax_pose(const char* rom_path, int pose, unsigned char* out, size_t c
         canvas.draw_full(full);
         return canvas.crop(out, cap, out_w, out_h, out_scale);
     }
+    if (!pack.has_frames() && !sax_cartridge_look())
+        return render_vanilla_sax_pose(rom, p, out, cap, out_w, out_h, out_scale);
     // No pack art: the cartridge Samus frame the game draws for this pose.
     if (!mf_sax_cartridge_frame(reinterpret_cast<const std::uint8_t*>(rom.data()), rom.size(),
                                 p.oam, p.gfx, full) || !full.pixels_4bpp)
@@ -1301,11 +1468,58 @@ int render_sax_pose(const char* rom_path, int pose, unsigned char* out, size_t c
     return canvas.crop(out, cap, out_w, out_h, out_scale);
 }
 
+// Pose previews are re-rendered from the ROM every UI frame; the render
+// depends only on the ROM and the installed pack, so cache it per pose
+// keyed by both files' stamps (and the pack epoch for same-tick rewrites).
+struct PoseCacheEntry {
+    bool valid = false;
+    int epoch = -1;
+    std::string rom_path;
+    FileStamp rom_stamp{};
+    FileStamp pack_stamp{};
+    int w = 0, h = 0, k = 1;
+    std::vector<unsigned char> px;
+};
+
 int pose_pixels_scaled_cb(void*, const char* rom_path, int pose, unsigned char* out,
                           size_t cap, int* out_w, int* out_h, int* out_scale) {
-    return g_target == kTargetSaX
-        ? render_sax_pose(rom_path, pose, out, cap, out_w, out_h, out_scale)
-        : render_pose(rom_path, pose, out, cap, out_w, out_h, out_scale);
+    if (!out || pose < 0 || pose >= kPoseCount) return 0;
+    static PoseCacheEntry caches[kTargetCount][kPoseCount];
+    PoseCacheEntry& entry = caches[g_target][pose];
+    const FileStamp rom_stamp = file_stamp(rom_path ? rom_path : "");
+    const FileStamp pack_stamp = file_stamp(pack_path(g_target));
+    const bool hit = entry.valid && entry.epoch == g_pack_epoch && rom_path &&
+                     entry.rom_path == rom_path &&
+                     entry.rom_stamp == rom_stamp &&
+                     entry.pack_stamp == pack_stamp;
+    if (!hit) {
+        std::vector<unsigned char> big(384u * 384u);
+        int w = 0, h = 0, k = 1;
+        const int ok = g_target == kTargetSaX
+                           ? render_sax_pose(rom_path, pose, big.data(),
+                                             big.size(), &w, &h, &k)
+                           : render_pose(rom_path, pose, big.data(), big.size(),
+                                         &w, &h, &k);
+        entry = PoseCacheEntry{};
+        entry.valid = ok != 0;
+        entry.epoch = g_pack_epoch;
+        entry.rom_path = rom_path ? rom_path : "";
+        entry.rom_stamp = rom_stamp;
+        entry.pack_stamp = pack_stamp;
+        if (ok) {
+            entry.w = w;
+            entry.h = h;
+            entry.k = k;
+            entry.px.assign(big.begin(),
+                            big.begin() + static_cast<std::size_t>(w) * h);
+        }
+    }
+    if (!entry.valid || cap < entry.px.size()) return 0;
+    std::memcpy(out, entry.px.data(), entry.px.size());
+    if (out_w) *out_w = entry.w;
+    if (out_h) *out_h = entry.h;
+    if (out_scale) *out_scale = entry.k;
+    return 1;
 }
 
 // 1x picture for launchers without pose_pixels_scaled: a full-body frame is
@@ -1342,6 +1556,412 @@ void set_target_cb(void*, int target) {
     sprites_provider().palette_count = bank_count();
 }
 
+const char* look_name_cb(void*) {
+    return g_target == kTargetSaX ? "Cartridge Samus look" : nullptr;
+}
+
+const char* look_help_cb(void*) {
+    return "Draw the SA-X with the cartridge Samus sprites in SA-X colours instead of its "
+           "own sprite (a full-body SA-X pack still comes first). Recolour it here once on.";
+}
+
+int look_get_cb(void*) { return sax_cartridge_look() ? 1 : 0; }
+
+void look_set_cb(void*, int on) {
+    launcher_ini_kv_write(config_path().string().c_str(), "MetroidFusion", kSaxLookKey,
+                          on ? "1" : "0");
+    prime_sax_look_cache(on != 0);
+    sprites_provider().palette_count = bank_count();
+}
+
+int preview_palette_cb(void*, std::uint16_t out[16]) {
+    if (g_target != kTargetSaX || !out) return 0;
+    std::copy_n(kVanillaSaxPalette, 16, out);
+    return 1;
+}
+
+// Renders every preview pose (in the colours the page would show) side by
+// side into a BMP next to the EXE, so a pack can be shared or checked
+// outside the launcher.
+int save_preview_sheet_cb(void*, const char* rom, char* status, size_t cap) {
+    auto say = [&](const char* text) {
+        if (status && cap) std::snprintf(status, cap, "%s", text);
+    };
+    if (!rom || !rom[0]) {
+        say("Choose a ROM first, then save the preview sheet.");
+        return 0;
+    }
+    std::uint16_t pal[16] = {};
+    if (bank_count() > 0)
+        palette_get_cb(nullptr, 0, pal);
+    else if (!preview_palette_cb(nullptr, pal))
+        default_bank(3, pal);
+
+    struct PoseImage {
+        int w = 0, h = 0;
+        std::vector<unsigned char> px;  // palette indices, row major
+    };
+    std::vector<PoseImage> poses;
+    for (int i = 0; i < kPoseCount; ++i) {
+        std::vector<unsigned char> buf(384u * 384u);
+        int w = 0, h = 0, k = 1;
+        if (!pose_pixels_scaled_cb(nullptr, rom, i, buf.data(), buf.size(), &w,
+                                   &h, &k) ||
+            w <= 0 || h <= 0)
+            continue;
+        buf.resize(static_cast<std::size_t>(w) * h);
+        poses.push_back({w, h, std::move(buf)});
+    }
+    if (poses.empty()) {
+        say("No preview poses could be rendered from that ROM.");
+        return 0;
+    }
+    constexpr int kPad = 8, kGap = 12;
+    int width = kPad * 2 - kGap, height = 0;
+    for (const auto& pose : poses) {
+        width += pose.w + kGap;
+        height = std::max(height, pose.h);
+    }
+    height += kPad * 2;
+    std::vector<std::uint8_t> rgb(static_cast<std::size_t>(width) * height * 3u);
+    for (std::size_t i = 0; i < rgb.size(); i += 3) {
+        rgb[i + 0] = 24;
+        rgb[i + 1] = 24;
+        rgb[i + 2] = 32;
+    }
+    int x0 = kPad;
+    for (const auto& pose : poses) {
+        const int y0 = height - kPad - pose.h;  // bottom-aligned
+        for (int y = 0; y < pose.h; ++y) {
+            for (int x = 0; x < pose.w; ++x) {
+                const unsigned index = pose.px[static_cast<std::size_t>(y) * pose.w + x] & 15u;
+                if (!index) continue;
+                const std::uint16_t word = pal[index];
+                const std::size_t at =
+                    (static_cast<std::size_t>(y0 + y) * width + x0 + x) * 3u;
+                rgb[at + 0] = static_cast<std::uint8_t>((word & 31u) << 3);
+                rgb[at + 1] = static_cast<std::uint8_t>(((word >> 5) & 31u) << 3);
+                rgb[at + 2] = static_cast<std::uint8_t>(((word >> 10) & 31u) << 3);
+            }
+        }
+        x0 += pose.w + kGap;
+    }
+    const char* file = g_target == kTargetSaX ? "sax_preview.bmp" : "samus_preview.bmp";
+    std::string error;
+    if (!write_bmp_rgb(exe_dir() / file, width, height, rgb, error)) {
+        say(error.c_str());
+        return 0;
+    }
+    char message[160];
+    std::snprintf(message, sizeof(message), "Saved %s next to the EXE (%zu poses).",
+                  file, poses.size());
+    say(message);
+    return 1;
+}
+
+// Reference-sheet colours (the Fusion swatch order used by the sheet
+// builder) mapped to ROM palette indices of the default Fusion bank.
+constexpr int kRefRgb[15][3] = {
+    {0, 0, 0}, {248, 248, 0}, {168, 168, 0}, {72, 248, 160}, {0, 160, 224},
+    {56, 80, 168}, {64, 24, 128}, {248, 248, 248}, {144, 200, 176},
+    {64, 120, 96}, {48, 40, 80}, {232, 40, 0}, {176, 32, 0}, {112, 24, 0},
+    {0, 248, 112}};
+constexpr std::uint8_t kRefRomIndex[15] = {1, 7, 12, 2, 3, 4, 5,
+                                          6, 13, 14, 15, 9, 8, 10, 11};
+
+struct RefBinding {
+    std::uint32_t oam = 0, body = 0, legs = 0;
+    int ref_id = 0, offset_x = 0, offset_y = 0;
+    bool operator<(const RefBinding& o) const {
+        if (oam != o.oam) return oam < o.oam;
+        if (body != o.body) return body < o.body;
+        return legs < o.legs;
+    }
+    bool operator==(const RefBinding& o) const {
+        return oam == o.oam && body == o.body && legs == o.legs;
+    }
+};
+
+// Builds an MFS4 pack from a samus_sprites folder: frames are cropped from
+// Samus_Fusion_Unique.png via its CSV index, converted to palette indices,
+// and bound to cartridge OAM frames through the generated bindings table
+// (tools/samus/reference_bindings.tsv, see import_reference_frames.py).
+// The reference art includes the arm cannon, so bindings hide the game's
+// own cannon layer like other baked-cannon packs.
+int import_reference_cb(void*, const char* folder, const char* rom,
+                        char* status, size_t cap) {
+    auto say = [&](const std::string& text) {
+        if (status && cap) std::snprintf(status, cap, "%s", text.c_str());
+    };
+    if (g_target != kTargetSamus) {
+        say("Reference sheets build Samus packs. Install a full-body pack "
+            "for the SA-X instead.");
+        return 0;
+    }
+    if (!folder || !folder[0]) {
+        say("Choose a samus_sprites folder first.");
+        return 0;
+    }
+    if (!rom || !rom[0]) {
+        say("Choose a ROM first, then import the reference sheets.");
+        return 0;
+    }
+    const std::filesystem::path dir(folder);
+    const auto sheet_path = dir / "Samus_Fusion_Unique.png";
+    const auto csv_path = dir / "samus_fusion_index.csv";
+    std::error_code ec;
+    if (!std::filesystem::exists(sheet_path, ec) ||
+        !std::filesystem::exists(csv_path, ec)) {
+        say("That folder needs Samus_Fusion_Unique.png and "
+            "samus_fusion_index.csv from a samus_sprites download.");
+        return 0;
+    }
+    const auto bindings_path =
+        find_resource("tools/samus/reference_bindings.tsv");
+    if (bindings_path.empty()) {
+        say("tools/samus/reference_bindings.tsv was not found next to the EXE.");
+        return 0;
+    }
+    Layout layout;
+    {
+        const auto layout_path = find_resource("tools/samus/layout.tsv");
+        std::string error;
+        if (layout_path.empty() || !load_layout(layout_path, layout, error)) {
+            say(error);
+            return 0;
+        }
+    }
+
+    // Reference frame rectangles by id.
+    struct RefRect { int x = 0, y = 0, w = 0, h = 0; };
+    std::map<int, RefRect> rects;
+    {
+        std::ifstream f(csv_path);
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.empty() || line[0] == 'i') continue;  // header
+            std::vector<std::string> tok;
+            std::stringstream ss(line);
+            std::string item;
+            while (std::getline(ss, item, ',')) tok.push_back(item);
+            if (tok.size() < 10) continue;
+            char* end = nullptr;
+            const long id = std::strtol(tok[0].c_str(), &end, 10);
+            if (end == tok[0].c_str() || id <= 0) continue;
+            auto num_at = [&](std::size_t at) {
+                return static_cast<int>(std::strtol(tok[at].c_str(), nullptr, 10));
+            };
+            rects[static_cast<int>(id)] = {num_at(8), num_at(9), num_at(6), num_at(7)};
+        }
+    }
+    if (rects.empty()) {
+        say("samus_fusion_index.csv contains no frame rectangles.");
+        return 0;
+    }
+
+    // Frame bindings (generated offline; see the generator's docstring).
+    std::vector<RefBinding> bindings;
+    {
+        std::ifstream f(bindings_path);
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            std::istringstream in(line);
+            RefBinding b;
+            double score = 0.0, frac = 0.0;
+            if (!(in >> b.oam >> b.body >> b.legs >> b.ref_id >> b.offset_x >>
+                  b.offset_y >> score >> frac))
+                continue;
+            bindings.push_back(b);
+        }
+    }
+    std::sort(bindings.begin(), bindings.end());
+    bindings.erase(std::unique(bindings.begin(), bindings.end()), bindings.end());
+    if (bindings.empty()) {
+        say("The reference bindings table is empty.");
+        return 0;
+    }
+
+    int sheet_w = 0, sheet_h = 0;
+    unsigned char* sheet =
+        launcher_image_load_rgba(sheet_path.string().c_str(), &sheet_w, &sheet_h);
+    if (!sheet) {
+        say("Could not read Samus_Fusion_Unique.png.");
+        return 0;
+    }
+    struct SpriteData {
+        int w = 0, h = 0;
+        std::vector<std::uint8_t> packed;
+    };
+    std::map<int, int> sprite_by_ref;
+    std::vector<SpriteData> sprites;
+    for (const auto& b : bindings) {
+        if (sprite_by_ref.count(b.ref_id)) continue;
+        const auto it = rects.find(b.ref_id);
+        if (it == rects.end()) continue;
+        const RefRect& r = it->second;
+        if (r.w <= 0 || r.h <= 0 || r.w > 256 || r.h > 256 ||
+            r.x < 0 || r.y < 0 || r.x + r.w > sheet_w || r.y + r.h > sheet_h)
+            continue;
+        SpriteData sprite;
+        sprite.w = r.w;
+        sprite.h = r.h;
+        const std::size_t stride = (static_cast<std::size_t>(r.w) + 1u) / 2u;
+        sprite.packed.assign(stride * r.h, 0);
+        for (int y = 0; y < r.h; ++y) {
+            for (int x = 0; x < r.w; ++x) {
+                const unsigned char* px =
+                    sheet + (static_cast<std::size_t>(r.y + y) * sheet_w +
+                             r.x + x) * 4u;
+                if (px[3] == 0) continue;
+                int best = 0, best_dist = 1 << 30;
+                for (int c = 0; c < 15; ++c) {
+                    const int dr = static_cast<int>(px[0]) - kRefRgb[c][0];
+                    const int dg = static_cast<int>(px[1]) - kRefRgb[c][1];
+                    const int db = static_cast<int>(px[2]) - kRefRgb[c][2];
+                    const int dist = dr * dr + dg * dg + db * db;
+                    if (dist < best_dist) {
+                        best_dist = dist;
+                        best = c;
+                        if (dist == 0) break;
+                    }
+                }
+                const std::uint8_t idx = kRefRomIndex[best];
+                std::uint8_t& byte = sprite.packed[y * stride + x / 2];
+                if (x & 1)
+                    byte = static_cast<std::uint8_t>(byte | (idx << 4));
+                else
+                    byte = static_cast<std::uint8_t>(byte | idx);
+            }
+        }
+        sprite_by_ref[b.ref_id] = static_cast<int>(sprites.size());
+        sprites.push_back(std::move(sprite));
+    }
+    launcher_image_free(sheet);
+    if (sprites.empty() || sprites.size() > MfSkinPack::max_sprites) {
+        say("No reference frames could be converted from that sheet.");
+        return 0;
+    }
+    std::vector<RefBinding> usable;
+    for (const auto& b : bindings)
+        if (sprite_by_ref.count(b.ref_id)) usable.push_back(b);
+    if (usable.empty()) {
+        say("No bindings matched frames in that sheet.");
+        return 0;
+    }
+
+    // Palette banks copied from the cartridge so every suit recolour
+    // applies to the indexed art (only the banks are overridden).
+    std::vector<std::uint8_t> rom_bytes;
+    {
+        std::ifstream f(rom, std::ios::binary | std::ios::ate);
+        if (!f) {
+            say("Could not open the selected ROM.");
+            return 0;
+        }
+        const auto size = static_cast<std::size_t>(f.tellg());
+        rom_bytes.resize(size);
+        f.seekg(0);
+        if (!f.read(reinterpret_cast<char*>(rom_bytes.data()), size)) {
+            say("Could not read the selected ROM.");
+            return 0;
+        }
+    }
+    std::map<std::uint32_t, std::vector<std::uint8_t>> records;
+    for (const auto& part : layout.palettes) {
+        for (std::uint32_t bank = 0; bank < part.count; ++bank) {
+            const std::uint32_t offset = part.offset + 32u * bank;
+            if (static_cast<std::size_t>(offset) + 32u > rom_bytes.size())
+                continue;
+            records[0x80000000u | offset] = std::vector<std::uint8_t>(
+                rom_bytes.begin() + offset, rom_bytes.begin() + offset + 32);
+        }
+    }
+
+    const auto out_path = pack_path();
+    const auto temp = out_path.string() + ".tmp";
+    {
+        std::ofstream f(temp, std::ios::binary | std::ios::trunc);
+        if (!f) {
+            say("Could not write samus.mfs next to the EXE.");
+            return 0;
+        }
+        auto w16 = [&](std::uint16_t v) {
+            const char b[2] = {static_cast<char>(v & 0xFF),
+                               static_cast<char>(v >> 8)};
+            f.write(b, 2);
+        };
+        auto w32 = [&](std::uint32_t v) {
+            const char b[4] = {static_cast<char>(v & 0xFF),
+                               static_cast<char>((v >> 8) & 0xFF),
+                               static_cast<char>((v >> 16) & 0xFF),
+                               static_cast<char>((v >> 24) & 0xFF)};
+            f.write(b, 4);
+        };
+        const char header[6] = {'M', 'F', 'S', '4', 1, 0};
+        f.write(header, 6);
+        w16(static_cast<std::uint16_t>(sprites.size()));
+        for (const auto& sprite : sprites) {
+            w16(static_cast<std::uint16_t>(sprite.w));
+            w16(static_cast<std::uint16_t>(sprite.h));
+            f.write(reinterpret_cast<const char*>(sprite.packed.data()),
+                    static_cast<std::streamsize>(sprite.packed.size()));
+        }
+        w32(static_cast<std::uint32_t>(usable.size()));
+        for (const auto& b : usable) {
+            w32(b.oam);
+            w32(b.body);
+            w32(b.legs);
+            w16(static_cast<std::uint16_t>(sprite_by_ref[b.ref_id]));
+            w16(static_cast<std::uint16_t>(static_cast<std::int16_t>(b.offset_x)));
+            w16(static_cast<std::uint16_t>(static_cast<std::int16_t>(b.offset_y)));
+            f.put(static_cast<char>(MfSkinPack::flag_hide_arm_cannon));
+            f.put(static_cast<char>(64));  // replace_tile_end
+        }
+        for (const auto& record : records) {
+            w32(record.first);
+            f.write(reinterpret_cast<const char*>(record.second.data()),
+                    static_cast<std::streamsize>(record.second.size()));
+        }
+        f.close();
+        if (!f) {
+            std::filesystem::remove(temp, ec);
+            say("Could not write samus.mfs next to the EXE.");
+            return 0;
+        }
+    }
+    {
+        std::string bytes;
+        MfSkinPack check;
+        if (!read_file(temp, bytes) || !check.load(bytes) || check.empty() ||
+            !check.has_frames()) {
+            std::filesystem::remove(temp, ec);
+            say("The imported pack did not validate, so samus.mfs was left "
+                "as it was.");
+            return 0;
+        }
+    }
+    backup_existing_pack();
+    std::filesystem::rename(temp, out_path, ec);
+    if (ec) {
+        std::filesystem::remove(out_path, ec);
+        ec.clear();
+        std::filesystem::rename(temp, out_path, ec);
+    }
+    if (ec) {
+        say("Could not replace samus.mfs.");
+        return 0;
+    }
+    invalidate_pack_cache(kTargetSamus);
+    char message[192];
+    std::snprintf(message, sizeof(message),
+                  "Imported %zu reference frames (%zu bindings) into "
+                  "samus.mfs.",
+                  sprites.size(), usable.size());
+    say(message);
+    return 1;
+}
+
 }  // namespace
 
 extern "C" const void* mf_sprites_launcher_provider(void) {
@@ -1370,6 +1990,13 @@ RecompLauncherCSprites& sprites_provider() {
         kTargetCount,
         target_name_cb,
         set_target_cb,
+        look_name_cb,
+        look_help_cb,
+        look_get_cb,
+        look_set_cb,
+        preview_palette_cb,
+        save_preview_sheet_cb,
+        import_reference_cb,
     };
     return provider;
 }

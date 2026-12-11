@@ -40,11 +40,12 @@ struct MapRect {
 // map, navigating around dead ends and U-bends instead of getting stuck in
 // greedy Manhattan local minima. When Samus has a non-zero travel heading
 // (samus_dx, samus_dy), prefers intercepting 1-2 screens ahead of her.
-template <typename IsRoomTile>
-bool choose_sector_step(int cur_x, int cur_y, int prev_x, int prev_y,
-                        int samus_x, int samus_y, int samus_dx, int samus_dy,
-                        const MapRect& samus_room, int bias_pct, uint32_t rng,
-                        IsRoomTile&& is_room, int* out_x, int* out_y) {
+template <typename IsRoomTile, typename CanStep>
+bool choose_sector_step_ex(int cur_x, int cur_y, int prev_x, int prev_y,
+                           int samus_x, int samus_y, int samus_dx, int samus_dy,
+                           const MapRect& samus_room, int bias_pct, uint32_t rng,
+                           IsRoomTile&& is_room, CanStep&& can_step,
+                           int* out_x, int* out_y) {
     constexpr int kDim = 32;
     constexpr int kDirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
     if (cur_x < 0 || cur_x >= kDim || cur_y < 0 || cur_y >= kDim) return false;
@@ -61,7 +62,7 @@ bool choose_sector_step(int cur_x, int cur_y, int prev_x, int prev_y,
         const int d = (i + tie) & 3;
         const int nx = cur_x + kDirs[d][0];
         const int ny = cur_y + kDirs[d][1];
-        if (!walkable(nx, ny)) continue;
+        if (!walkable(nx, ny) || !can_step(cur_x, cur_y, nx, ny)) continue;
         opts[opt_n++] = d;
         if (nx != prev_x || ny != prev_y) fwd_opts[fwd_n++] = d;
     }
@@ -138,7 +139,7 @@ bool choose_sector_step(int cur_x, int cur_y, int prev_x, int prev_y,
         const int16_t next_d = static_cast<int16_t>(dist[idx] + 1);
         for (int d = 0; d < 4; ++d) {
             const int nx = x + kDirs[d][0], ny = y + kDirs[d][1];
-            if (!walkable(nx, ny)) continue;
+            if (!walkable(nx, ny) || !can_step(x, y, nx, ny)) continue;
             const int nidx = ny * kDim + nx;
             if (dist[nidx] >= 0) continue;
             dist[nidx] = next_d;
@@ -181,6 +182,17 @@ bool choose_sector_step(int cur_x, int cur_y, int prev_x, int prev_y,
     *out_x = cur_x + kDirs[chosen][0];
     *out_y = cur_y + kDirs[chosen][1];
     return true;
+}
+
+template <typename IsRoomTile>
+bool choose_sector_step(int cur_x, int cur_y, int prev_x, int prev_y,
+                        int samus_x, int samus_y, int samus_dx, int samus_dy,
+                        const MapRect& samus_room, int bias_pct, uint32_t rng,
+                        IsRoomTile&& is_room, int* out_x, int* out_y) {
+    return choose_sector_step_ex(cur_x, cur_y, prev_x, prev_y, samus_x, samus_y,
+                                 samus_dx, samus_dy, samus_room, bias_pct, rng,
+                                 is_room, [](int, int, int, int) { return true; },
+                                 out_x, out_y);
 }
 
 // --- True 2D Line-of-Sight & Tactical Aiming ---------------------------------

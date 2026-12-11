@@ -51,10 +51,16 @@ Bindings are sorted strictly ascending by the tuple `(oam, body, legs, armed)`, 
 Bits 5–7 must be zero. A pack holds at most 1024 sprites. `frames.json` bindings take optional `"body"`, `"legs"` (hex strings), `"hide_arm_cannon": true`, `"armed_cannon": true` and `"armed": true`; `samus_sheets.py` writes `MFS4` only when a binding uses them, `MFS3` otherwise.
 
 ## SA-X enemy (`sax.mfs`)
-By default the SA-X enemy is drawn as the cartridge Samus, in the SA-X suit colours (bank `0x28dddc`), whatever `samus.mfs` holds: each SA-X frame is replaced by the matching base-game Samus frame (body, legs and arm cannon, read from the ROM). A custom Samus pack never shows on the SA-X. `sax.mfs` beside the EXE changes that look (Sprites page, **Sprite for: SA-X**):
+By default the SA-X enemy keeps its own vanilla sprite, whatever `samus.mfs` holds: a custom Samus pack never shows on the SA-X. The Sprites page (**Sprite for: SA-X**) offers two ways to change it:
 
-- **Colours:** saving colours on the page writes a colours-only `sax.mfs` holding the SA-X suit bank record (`0x28dddc`), applied to the cartridge Samus frames and faded with the game's own SA-X palette.
-- **Art:** **Install pack...** takes a full-body `MFS3`/`MFS4` pack. Tile-only `MFS1`/`MFS2` packs are refused for the SA-X. Removing `sax.mfs` brings back the cartridge Samus look.
+- **Cartridge Samus look** (`config.ini` `[MetroidFusion]` `sax_cartridge_look = 1`) draws it as the cartridge Samus in the SA-X suit colours (bank `0x28dddc`): each SA-X frame is replaced by the matching base-game Samus frame (body, legs and arm cannon, read from the ROM).
+- `sax.mfs` beside the EXE:
+
+  - **Colours:** with the cartridge Samus look on (or a full-body pack installed), saving colours on the page writes the SA-X suit bank record (`0x28dddc`) into `sax.mfs`, applied to the Samus-style frames and faded with the game's own SA-X palette. The vanilla SA-X sprite keeps its own colours.
+  - **Art:** **Install pack...** takes a full-body `MFS3`/`MFS4` pack, which is drawn whether or not the cartridge Samus look is on. Tile-only `MFS1`/`MFS2` packs are refused for the SA-X. Removing `sax.mfs` brings back the vanilla SA-X (or the cartridge Samus look, if it's on).
+
+How a full-body SA-X pack's art is found:
+
 - Each SA-X frame is looked up first as a binding keyed by the SA-X's own OAM frame (`oam`) and graphics (`body` = the frame's `pGraphics + 2`, `legs` = `0`), so a pack can draw SA-X frames directly.
 - Otherwise the frame goes through a built-in pose map (`src/mf_sax_frames.inc`, generated from the decompilation) to the closest Samus frame (running, standing, aiming, spin jump and so on) and its arm cannon frame, and that frame's Samus binding is used. A mapped Samus binding is used only if it hides the arm cannon (flag bit 2) or is a morph-ball frame, because the SA-X's own cannon is hidden while the art is drawn. Otherwise the cartridge Samus frame shows.
 - The SA-X poses with no Samus equivalent (the Restricted Lab cutscene, being covered by Metroids, transforming) keep the SA-X's own sprite.
@@ -100,11 +106,22 @@ Open **Controller Settings → Custom Sprites** (the button sits under
   transparent, so a partially painted tile can use magenta for transparent
   pixels.
 - **Remove pack** restores the cartridge sprites and keeps a backup.
+- **Save preview sheet** renders the page's preview poses (in the colours
+  shown) side by side to `samus_preview.bmp` / `sax_preview.bmp` next to the
+  EXE.
+- **Import reference sheets...** builds an `MFS4` pack from a
+  `samus_sprites` folder (`Samus_Fusion_Unique.png` +
+  `samus_fusion_index.csv`). Frames are bound to cartridge OAM frames via
+  `tools/samus/reference_bindings.tsv`, generated offline by
+  `tools/samus/import_reference_frames.py` (render each cartridge frame
+  from the ROM and match it against the reference crops). The reference
+  art includes the arm cannon, so imported bindings hide the game's
+  cannon layer; frames the matcher cannot align confidently keep the
+  cartridge art. Palette banks for every suit are copied from the ROM.
 - **Sprite for** switches the page between Samus (`samus.mfs`) and the SA-X
   enemy (`sax.mfs`, see above).
 
-The clean per-frame PNGs in `samus_sprites/` are art references and palette
-swatches. To turn a full-body PNG sheet into `samus.mfs`, author a
-`frames.json` manifest that binds each frame to a Samus OAM offset and compile
-it with the `--frames` command above; the launcher can then install the
-resulting `MFS3`/`MFS4` pack.
+To author a full-body PNG sheet by hand instead, write a `frames.json`
+manifest that binds each frame to a Samus OAM offset and compile it with
+the `--frames` command above; the launcher can then install the resulting
+`MFS3`/`MFS4` pack.

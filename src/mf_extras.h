@@ -1,5 +1,5 @@
 // mf_extras.h - Cheats (infinite health / missiles / power bombs, reveal
-// map / items / blocks) and
+// map / items / blocks, debug menu, randomizer warp keeps progress) and
 // Q.O.L/Extras options (faster doors and elevators, an accurate clock, no
 // low-health alarm, instant message text) for solo play.
 //

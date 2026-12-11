@@ -37,6 +37,9 @@ namespace {
 
 
 std::array<std::string, MF_MUSIC_TRACK_COUNT> g_paths;
+std::array<int, MF_MUSIC_TRACK_COUNT> g_trim_volume{};
+std::array<int, MF_MUSIC_TRACK_COUNT> g_loop_start_ms{};
+std::array<int, MF_MUSIC_TRACK_COUNT> g_loop_end_ms{};
 bool g_loaded = false;
 
 std::string exe_dir();
@@ -77,38 +80,66 @@ void load_locked() {
     if (g_loaded) return;
     g_loaded = true;
     for (auto& path : g_paths) path.clear();
+    g_trim_volume.fill(100);
+    g_loop_start_ms.fill(0);
+    g_loop_end_ms.fill(0);
 
     const std::string path = ini_path();
     std::FILE* f = std::fopen(path.c_str(), "r");
     if (!f) return;
     char line[2048];
     bool in_music = false;
+    bool in_trim = false;
     while (std::fgets(line, sizeof(line), f)) {
         std::string text = trim(line);
         if (text.empty() || text[0] == ';' || text[0] == '#') continue;
         if (text.front() == '[' && text.back() == ']') {
             in_music = text == "[Music]";
+            in_trim = text == "[MusicTrim]";
             continue;
         }
-        if (!in_music) continue;
         const std::size_t eq = text.find('=');
         if (eq == std::string::npos) continue;
         const std::string key = trim(text.substr(0, eq));
-        if (key.empty() ||
-            !std::all_of(key.begin(), key.end(),
-                         [](unsigned char c) { return std::isdigit(c) != 0; }))
-            continue;
-        const long index = std::strtol(key.c_str(), nullptr, 10);
-        if (index < 0 || index >= MF_MUSIC_TRACK_COUNT) continue;
-        std::string value = trim(text.substr(eq + 1));
-        if (!value.empty()) g_paths[static_cast<std::size_t>(index)] = value;
+        const std::string value = trim(text.substr(eq + 1));
+        if (in_music) {
+            if (key.empty() ||
+                !std::all_of(key.begin(), key.end(),
+                             [](unsigned char c) { return std::isdigit(c) != 0; }))
+                continue;
+            const long index = std::strtol(key.c_str(), nullptr, 10);
+            if (index < 0 || index >= MF_MUSIC_TRACK_COUNT) continue;
+            if (!value.empty()) g_paths[static_cast<std::size_t>(index)] = value;
+        } else if (in_trim) {
+            const std::size_t dot = key.find('.');
+            if (dot == std::string::npos) continue;
+            const std::string id_text = key.substr(0, dot);
+            const std::string field = key.substr(dot + 1);
+            if (id_text.empty() ||
+                !std::all_of(id_text.begin(), id_text.end(),
+                             [](unsigned char c) { return std::isdigit(c) != 0; }))
+                continue;
+            const long index = std::strtol(id_text.c_str(), nullptr, 10);
+            if (index < 0 || index >= MF_MUSIC_TRACK_COUNT) continue;
+            const long number = std::strtol(value.c_str(), nullptr, 10);
+            const auto slot = static_cast<std::size_t>(index);
+            if (field == "volume")
+                g_trim_volume[slot] = static_cast<int>(std::clamp(number, 0L, 200L));
+            else if (field == "loop_start")
+                g_loop_start_ms[slot] = static_cast<int>(std::max(number, 0L));
+            else if (field == "loop_end")
+                g_loop_end_ms[slot] = static_cast<int>(std::max(number, 0L));
+        }
     }
     std::fclose(f);
 }
 
 void save_locked() {
     const std::string path = ini_path();
-    std::FILE* f = std::fopen(path.c_str(), "w");
+    // Write to a sibling temp file and rename over the target, so a crash
+    // mid-save cannot leave a truncated music.ini behind.
+    const std::string temp = path + ".tmp";
+    std::FILE* f = std::fopen(temp.c_str(), "w");
     if (!f) return;
     std::fputs("; Metroid Fusion custom music and sound effect replacements.\n", f);
     std::fputs("; Keys are sound ids: 0-99 songs, 100-744 sound effects.\n", f);
@@ -119,7 +150,39 @@ void save_locked() {
         if (path.empty()) continue;
         std::fprintf(f, "%d = %s\n", i, path.c_str());
     }
+    bool any_trim = false;
+    for (int i = 0; i < MF_MUSIC_TRACK_COUNT; ++i) {
+        const auto slot = static_cast<std::size_t>(i);
+        if (g_trim_volume[slot] != 100 || g_loop_start_ms[slot] != 0 ||
+            g_loop_end_ms[slot] != 0)
+            any_trim = true;
+    }
+    if (any_trim) {
+        std::fputs("[MusicTrim]\n", f);
+        std::fputs("; Per-sound volume percent and loop range in milliseconds\n"
+                   "; (loop_start/loop_end of 0 = whole file).\n", f);
+        for (int i = 0; i < MF_MUSIC_TRACK_COUNT; ++i) {
+            const auto slot = static_cast<std::size_t>(i);
+            if (g_trim_volume[slot] != 100)
+                std::fprintf(f, "%d.volume = %d\n", i, g_trim_volume[slot]);
+            if (g_loop_start_ms[slot] != 0)
+                std::fprintf(f, "%d.loop_start = %d\n", i, g_loop_start_ms[slot]);
+            if (g_loop_end_ms[slot] != 0)
+                std::fprintf(f, "%d.loop_end = %d\n", i, g_loop_end_ms[slot]);
+        }
+    }
     std::fclose(f);
+    std::error_code ec;
+    std::filesystem::rename(temp, path, ec);
+    if (ec) {
+        // Some platforms refuse to rename over an existing file; fall back
+        // to remove + rename, and finally to a direct write is unnecessary
+        // because the temp copy still holds the only sane contents.
+        std::filesystem::remove(path, ec);
+        ec.clear();
+        std::filesystem::rename(temp, path, ec);
+        if (ec) std::filesystem::remove(temp, ec);
+    }
 }
 
 SDL_AudioDeviceID g_preview_device = 0;
@@ -133,6 +196,13 @@ void close_effect_device() {
     g_effect_device = 0;
 }
 int g_preview_track = -1;
+// What the preview device is playing (the visualizer reads the playhead).
+struct PreviewPcm {
+    std::vector<int16_t> pcm;  // mono, at the device's rate
+    int rate = 0;
+    int latency = 0;           // frames in the device buffer, still to be heard
+};
+PreviewPcm g_preview_pcm;
 std::string g_rom_hint;
 std::atomic<int> g_preview_pending{-1};
 std::atomic<int> g_preview_ready{-1};
@@ -275,13 +345,21 @@ bool play_audio_mono(const std::vector<int16_t>& mono, int rate, int index) {
     SDL_PauseAudioDevice(device, 0);
     g_preview_device = device;
     g_preview_track = index;
+    g_preview_pcm.pcm = std::move(pcm);
+    g_preview_pcm.rate = static_cast<int>(got.freq);
+    g_preview_pcm.latency = static_cast<int>(got.samples);
     return true;
 }
 
-bool play_audio_file(const std::string& path, int index) {
+bool play_audio_file(const std::string& path, int index, float gain = 1.0f) {
     std::vector<int16_t> mono;
     int rate = 0;
     if (!load_audio_mono(path, mono, rate)) return false;
+    if (gain != 1.0f) {
+        for (auto& sample : mono)
+            sample = static_cast<int16_t>(std::clamp(
+                std::lround(sample * gain), -32768L, 32767L));
+    }
     return play_audio_mono(mono, rate, index);
 }
 
@@ -303,6 +381,10 @@ struct RomSounds {
 };
 RomSounds g_rom_sounds;
 bool g_rom_sounds_scanned = false;
+// The hint the last scan ran with. The list asks for names/categories for
+// every row on every frame; without this each ask rebuilt the effective ROM
+// path (and read rom.cfg from disk whenever no hint was set yet).
+std::string g_scan_hint;
 
 std::string current_rom_path() {
     return g_rom_hint.empty() ? read_first_line("rom.cfg") : g_rom_hint;
@@ -339,7 +421,12 @@ void sync_preview_cache(std::uint64_t key) {
 }
 
 void scan_rom_sounds() {
+    if (g_rom_sounds_scanned &&
+        (g_rom_hint == g_scan_hint ||
+         (!g_rom_hint.empty() && g_rom_hint == g_rom_sounds.path)))
+        return;
     const std::string path = current_rom_path();
+    g_scan_hint = g_rom_hint;
     if (g_rom_sounds_scanned && g_rom_sounds.path == path) return;
     g_rom_sounds_scanned = true;
     g_rom_sounds = RomSounds{};
@@ -472,6 +559,97 @@ void stop_preview_impl() {
         g_preview_device = 0;
     }
     g_preview_track = -1;
+    g_preview_pcm = PreviewPcm{};
+}
+
+// ---- Visualizer ------------------------------------------------------------------
+// The spectrum of what the preview device is playing right now: the samples at
+// the playhead (queued minus still waiting, minus the device's own buffer),
+// Hann-windowed through a 4096-point FFT, summed into log-spaced bands from
+// 40 Hz up and scaled from -60 dBFS (0) to 0 dBFS (1).
+constexpr int kFftSize = 4096;
+
+void fft_in_place(std::vector<double>& re, std::vector<double>& im) {
+    const std::size_t n = re.size();
+    for (std::size_t i = 1, j = 0; i < n; ++i) {
+        std::size_t bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) {
+            std::swap(re[i], re[j]);
+            std::swap(im[i], im[j]);
+        }
+    }
+    for (std::size_t len = 2; len <= n; len <<= 1) {
+        const double angle = -2.0 * 3.14159265358979323846 / static_cast<double>(len);
+        const double wr = std::cos(angle), wi = std::sin(angle);
+        for (std::size_t i = 0; i < n; i += len) {
+            double cr = 1.0, ci = 0.0;
+            for (std::size_t k = 0; k < len / 2; ++k) {
+                const std::size_t a = i + k, b = a + len / 2;
+                const double tr = re[b] * cr - im[b] * ci;
+                const double ti = re[b] * ci + im[b] * cr;
+                re[b] = re[a] - tr;
+                im[b] = im[a] - ti;
+                re[a] += tr;
+                im[a] += ti;
+                const double next = cr * wr - ci * wi;
+                ci = cr * wi + ci * wr;
+                cr = next;
+            }
+        }
+    }
+}
+
+int preview_levels_impl(void*, float* out, int count) {
+    if (!out || count <= 0) return 0;
+    for (int b = 0; b < count; ++b) out[b] = 0.0f;
+    const PreviewPcm& p = g_preview_pcm;
+    if (!g_preview_device || g_preview_track < 0 || p.pcm.empty() || p.rate <= 0) return 0;
+    const long long total = static_cast<long long>(p.pcm.size());
+    const long long waiting =
+        static_cast<long long>(SDL_GetQueuedAudioSize(g_preview_device) / sizeof(int16_t));
+    const long long head = total - waiting - p.latency;
+    if (head <= 0) return count;  // still in the device buffer: silence so far
+    // Reused buffers and a precomputed Hann window: this runs every frame
+    // the meter is visible, so it must not allocate or re-cosine per call.
+    static thread_local std::vector<double> re, im;
+    re.assign(kFftSize, 0.0);
+    im.assign(kFftSize, 0.0);
+    static const std::array<double, kFftSize> hann = [] {
+        std::array<double, kFftSize> window{};
+        for (int i = 0; i < kFftSize; ++i)
+            window[static_cast<std::size_t>(i)] =
+                0.5 - 0.5 * std::cos(2.0 * 3.14159265358979323846 * i / (kFftSize - 1));
+        return window;
+    }();
+    for (int i = 0; i < kFftSize; ++i) {
+        const long long at = head - kFftSize + i;
+        const double s = at >= 0 && at < total ? p.pcm[static_cast<std::size_t>(at)] / 32768.0 : 0.0;
+        re[static_cast<std::size_t>(i)] = s * hann[static_cast<std::size_t>(i)];
+    }
+    fft_in_place(re, im);
+    // A full-scale sine peaks at kFftSize / 4 through the Hann window.
+    const double full = kFftSize / 4.0;
+    const double nyquist = p.rate / 2.0;
+    const double lo = 40.0, hi = std::min(16000.0, nyquist);
+    const double bin_hz = static_cast<double>(p.rate) / kFftSize;
+    for (int b = 0; b < count; ++b) {
+        const double f0 = lo * std::pow(hi / lo, static_cast<double>(b) / count);
+        const double f1 = lo * std::pow(hi / lo, static_cast<double>(b + 1) / count);
+        int k0 = static_cast<int>(std::floor(f0 / bin_hz));
+        int k1 = static_cast<int>(std::ceil(f1 / bin_hz));
+        k0 = std::clamp(k0, 1, kFftSize / 2 - 1);
+        k1 = std::clamp(k1, k0 + 1, kFftSize / 2);
+        double power = 0.0;
+        for (int k = k0; k < k1; ++k) {
+            const double mag = std::hypot(re[static_cast<std::size_t>(k)], im[static_cast<std::size_t>(k)]) / full;
+            power += mag * mag;
+        }
+        const double db = 10.0 * std::log10(std::max(power, 1e-12));
+        out[b] = static_cast<float>(std::clamp((db + 60.0) / 60.0, 0.0, 1.0));
+    }
+    return count;
 }
 
 int previewing_impl() {
@@ -515,8 +693,12 @@ int preview_track_impl(void*, int index) {
     stop_preview_impl();
 
     const std::string path = g_paths[static_cast<std::size_t>(index)];
-    if (!path.empty())
-        return play_audio_file(path, index) ? 1 : 0;
+    if (!path.empty()) {
+        // Audition the replacement as it will play in game, trim included.
+        const float gain =
+            static_cast<float>(g_trim_volume[static_cast<std::size_t>(index)]) / 100.0f;
+        return play_audio_file(path, index, gain) ? 1 : 0;
+    }
 
     const std::string cached = preview_cache_path(index);
     if (std::filesystem::exists(cached)) {
@@ -574,12 +756,14 @@ int play_effect_impl(void*, int index) {
     // slot, leaving any music preview state as it was.
     const SDL_AudioDeviceID prev_device = g_preview_device;
     const int prev_track = g_preview_track;
+    PreviewPcm prev_pcm = std::move(g_preview_pcm);
     close_effect_device();
     g_preview_device = 0;
     const bool ok = play_audio_file(cached, index);
     if (ok) g_effect_device = g_preview_device;
     g_preview_device = prev_device;
     g_preview_track = prev_track;
+    g_preview_pcm = std::move(prev_pcm);
     if (ok) {
         ensure_exit_hook();
         return 1;
@@ -630,15 +814,46 @@ int provider_track_category(void*, int index) {
 
 const char* provider_path(void*, int index) {
     if (index < 0 || index >= MF_MUSIC_TRACK_COUNT) return nullptr;
+    load_locked();
     return g_paths[static_cast<std::size_t>(index)].c_str();
 }
 
 void provider_set(void*, int index, const char* path) {
     if (index < 0 || index >= MF_MUSIC_TRACK_COUNT) return;
+    load_locked();
     std::string value = path ? trim(path) : std::string();
     if (g_paths[static_cast<std::size_t>(index)] == value) return;
     if (g_preview_track == index) stop_preview_impl();
     g_paths[static_cast<std::size_t>(index)] = value;
+    save_locked();
+}
+
+int trim_get_cb(void*, int index, int* volume, int* loop_start_ms,
+                int* loop_end_ms) {
+    if (index < 0 || index >= MF_MUSIC_TRACK_COUNT) return 0;
+    load_locked();
+    const auto slot = static_cast<std::size_t>(index);
+    if (volume) *volume = g_trim_volume[slot];
+    if (loop_start_ms) *loop_start_ms = g_loop_start_ms[slot];
+    if (loop_end_ms) *loop_end_ms = g_loop_end_ms[slot];
+    return 1;
+}
+
+void trim_set_cb(void*, int index, int volume, int loop_start_ms,
+                 int loop_end_ms) {
+    if (index < 0 || index >= MF_MUSIC_TRACK_COUNT) return;
+    load_locked();
+    const auto slot = static_cast<std::size_t>(index);
+    volume = std::clamp(volume, 0, 200);
+    loop_start_ms = std::max(loop_start_ms, 0);
+    loop_end_ms = std::max(loop_end_ms, 0);
+    if (g_trim_volume[slot] == volume && g_loop_start_ms[slot] == loop_start_ms &&
+        g_loop_end_ms[slot] == loop_end_ms)
+        return;
+    if (g_preview_track == index) stop_preview_impl();
+    g_trim_volume[slot] = volume;
+    g_loop_start_ms[slot] = loop_start_ms;
+    g_loop_end_ms[slot] = loop_end_ms;
     save_locked();
 }
 
@@ -663,6 +878,9 @@ extern "C" const void* mf_music_launcher_provider(void) {
         208,                    // Normal Missile Explode (Zack's exit)
         prepare_effect_impl,
         play_effect_impl,
+        preview_levels_impl,
+        trim_get_cb,
+        trim_set_cb,
     };
     return &provider;
 }
@@ -689,4 +907,14 @@ extern "C" const char* mf_music_track_path(int index) {
 
 extern "C" void mf_music_set_track_path(int index, const char* path) {
     provider_set(nullptr, index, path);
+}
+
+extern "C" void mf_music_track_trim(int index, int* volume, int* loop_start_ms,
+                                    int* loop_end_ms) {
+    trim_get_cb(nullptr, index, volume, loop_start_ms, loop_end_ms);
+}
+
+extern "C" void mf_music_set_track_trim(int index, int volume, int loop_start_ms,
+                                        int loop_end_ms) {
+    trim_set_cb(nullptr, index, volume, loop_start_ms, loop_end_ms);
 }

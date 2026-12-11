@@ -18,9 +18,9 @@ bool mf_coop_pickup_alerts_enabled();
 const RecompLauncherCGameVolume* mf_game_volumes(int* count);
 
 // Cheats page toggles: Infinite health / missiles / power bombs and Reveal
-// map / items / blocks, Debug menu (config.ini infinite_health,
-// infinite_missiles, infinite_power_bombs, reveal_map, reveal_items,
-// reveal_blocks, debug_menu).
+// map / items / blocks, Debug menu, Warp keeps progress (config.ini
+// infinite_health, infinite_missiles, infinite_power_bombs, reveal_map,
+// reveal_items, reveal_blocks, debug_menu, warp_keeps_progress).
 const RecompLauncherCGameOption* mf_game_cheats(int* count);
 
 // Launcher name for a ROM that is not the retail USA cartridge (and not a

@@ -89,6 +89,14 @@ constexpr uint32_t kLandingTail = 0x08009704;
 // SamusWallJumping: "yVelocity <= 0 &&" before turning back into a spin when
 // the opposite direction is held.
 constexpr uint32_t kWallJumpTurnCheck = 0x08007952, kWallJumpTurnDirection = 0x0800795A;
+// SamusSpinning: "suitMiscStatus & SMF_SPACE_JUMP" (r2 = suitMiscStatus).
+// With Space Jump (and so Screw Attack) the wall jump check below it, an
+// else-if, never runs: the US game has no wall jumps once Space Jump is
+// owned. kSpinWallJumpBlock is that check ("else if (walljumpTimer != 0)").
+constexpr uint32_t kSpinSpaceJumpCheck = 0x08007204, kSpinWallJumpBlock = 0x08007258;
+constexpr uint32_t gSamusPhysics = 0x03001330;  // +0x00 slowed
+constexpr uint8_t kSmfSpaceJump = 0x04;
+constexpr uint32_t kWalljumpTimer = 0x04, kLastWallTouched = 0x10;
 // ZazabiProjectilesCollision: the projectile type check, the normal-missile
 // path (after its type test) and the charged Charge Beam path (part test,
 // then the damage).
@@ -387,6 +395,26 @@ int on_wall_jump_turn(uint32_t, int, ArmCpuState* cpu) {
     return 1;
 }
 
+// With Space Jump or Screw Attack, run the wall jump check as well. A fresh A
+// press facing away from the wall still tries the wall jump first; any other
+// fresh A press is a Space Jump, as before. Without an A press the check
+// only counts the timer down and eases the drift, which the Space Jump
+// branch would not have done anything with.
+int on_spin_space_jump(uint32_t, int, ArmCpuState* cpu) {
+    if (!cpu || !(cpu->R[2] & kSmfSpaceJump) || r8(gSamusPhysics) != 0) return 0;
+    const uint8_t timer = r8(gSamusData + kWalljumpTimer);
+    if (timer == 0) return 0;
+    const bool press_a = (r16(gChangedInput) & kKeyA) != 0;
+    const bool away_from_wall =
+        (r16(gSamusData + kDirection) & r16(gSamusData + kLastWallTouched)) != 0;
+    if (press_a && !away_from_wall) {
+        w8(gSamusData + kWalljumpTimer, static_cast<uint8_t>(timer - 1));
+        return 0;  // a Space Jump
+    }
+    cpu->R[15] = kSpinWallJumpBlock;
+    return 1;
+}
+
 // --- Zazabi ------------------------------------------------------------------------
 int on_zazabi_type(uint32_t, int, ArmCpuState* cpu) {
     if (!cpu) return 0;
@@ -431,6 +459,7 @@ const Hook kHooks[] = {
     {"mf-qol-bomb-jump", kMidAirBombBounce, 0x78D9, &MfQolOptions::bomb_jump, &on_mid_air_bomb_bounce},
     {"mf-qol-landing", kLandingTail, 0x2001, &MfQolOptions::landing_momentum, &on_landing},
     {"mf-qol-wall-jump", kWallJumpTurnCheck, 0x211C, &MfQolOptions::single_wall_jump, &on_wall_jump_turn},
+    {"mf-qol-wall-jump", kSpinSpaceJumpCheck, 0x2004, &MfQolOptions::single_wall_jump, &on_spin_space_jump},
     {"mf-qol-zazabi", kZazabiType, 0x7BE0, &MfQolOptions::zazabi_weapons, &on_zazabi_type},
     {"mf-qol-beam-charge", kShootingNoChargeBeq, 0xD01A, &MfQolOptions::normal_beam_charge, &on_no_charge_beam},
     {"mf-qol-beam-charge", kNewProjectileNoChargeBeq, 0xD02D, &MfQolOptions::normal_beam_charge, &on_no_charge_beam},

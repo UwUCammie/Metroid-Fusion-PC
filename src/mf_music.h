@@ -34,6 +34,14 @@ const char* mf_music_track_path(int index);
 // Set (or clear, with NULL/"") a replacement and persist music.ini.
 void mf_music_set_track_path(int index, const char* path);
 
+// Per-track replacement trim (music.ini [MusicTrim]): playback volume
+// percent (100 = as recorded, clamped 0-200) and loop range in milliseconds
+// (0/0 = whole file). Defaults are volume 100, loop 0/0.
+void mf_music_track_trim(int index, int* volume, int* loop_start_ms,
+                         int* loop_end_ms);
+void mf_music_set_track_trim(int index, int volume, int loop_start_ms,
+                             int loop_end_ms);
+
 // Runtime overlay: add the active replacements to the 65536 Hz mono S16
 // producer stream and keep the replaced cartridge sounds muted. Safe to call
 // from the emulation thread only.
@@ -56,6 +64,11 @@ void mf_music_reset_overlay(void);
 // them). Applied to the cartridge's own sounds and to replacements. Solo play
 // only, like the rest of the overlay: netplay keeps untouched guest audio.
 void mf_music_set_mix_volumes(int music, int sfx);
+
+// Sound id detected on each of the eight music players (-1 = silent), for
+// the in-game Audio menu's "Now playing" readout. Copies at most
+// max_players entries and returns how many were written.
+int mf_music_now_playing(int* out_ids, int max_players);
 
 #ifdef __cplusplus
 }

@@ -339,6 +339,9 @@ struct Scene {
     std::uint32_t extra_right = 0;
     bool bg0_overlay = false;
     bool bg0_spotlight = false;
+    // Water/liquid rooms (room effectY set, BG0 not RLE): BG0 holds the liquid
+    // with its surface at tilemap row 0 (see water_margin_action).
+    bool bg0_water = false;
     int spotlight_cx = 0;
     int spotlight_cy = 0;
     std::uint16_t spotlight_dark_tile = 0x03D3u;
@@ -1396,6 +1399,7 @@ void fail_closed() {
     g_scene.valid = false;
     g_scene.bg0_overlay = false;
     g_scene.bg0_spotlight = false;
+    g_scene.bg0_water = false;
     g_scene.solid_fill_metatile = 0;
     g_scene.hud_count = 0;
     g_scene.minimap_x = 214;
@@ -1409,6 +1413,29 @@ void fail_closed() {
     gba::g_ws_obj_margin_window_passthrough = 0;
 }
 
+// The liquid layer in the zoomed view's top/bottom margin rows. The game
+// (ScrollAutoBg0) scrolls BG0 so its tilemap row 0, the surface, lands on the
+// surface's screen row: a 256x512 map (water above, blank below) while the
+// surface is on or below the screen, clamped at 256px below, and a 256x256
+// all-water map once it is above. Both only hold up for the native 160 rows:
+// the 20 extra rows above wrap into the water half (water drawn at the top of
+// the view while the surface is far below), and a surface just above the
+// native top leaves water above it. Rows above the surface are left empty
+// instead; rows at or below it keep the game's own wrapped tiles.
+int water_margin_action(int screen_y) {
+    const GbaBus& bus = *g_scene.bus;
+    const auto* io = bus.io().raw();
+    const auto* iwram = bus.iwram_ptr();
+    // The surface's screen row: -BG0VOFS (which also carries the game's wave
+    // offset), taken nearest the game's own unclamped estimate.
+    const int vofs = read16(io + 0x12u) & 0x1FF;
+    const int estimate =
+        -static_cast<int>(static_cast<std::int16_t>(read16(iwram + (kBg0Position + 2u - kIwramBase)))) / 4;
+    int surface = (-vofs) & 0x1FF;
+    surface += 512 * floor_div(estimate - surface + 256, 512);
+    return screen_y < surface ? gba::kWsTilemapUnavailable : gba::kWsTilemapKeepWrapped;
+}
+
 int tilemap_run_provider(int bg, int hardware_x, int screen_y, std::uint16_t* out_entry,
                         unsigned* columns) {
     if (columns) *columns = 8;
@@ -1419,6 +1446,8 @@ int tilemap_run_provider(int bg, int hardware_x, int screen_y, std::uint16_t* ou
     if (!background.enabled || !background.authenticated ||
         background.kind == BgKind::kUnavailable)
         return gba::kWsTilemapUnavailable;
+    if (bg == 0 && g_scene.bg0_water && (screen_y < 0 || screen_y >= 160))
+        return water_margin_action(screen_y);
     if (background.kind == BgKind::kHardwareWrapped) {
         // Dark-room / dim-room BG0 spotlight (512x256 centered on Samus with a
         // 128x128 hole): never apply wall fill_shift (which would clone the
@@ -1864,6 +1893,9 @@ void mf_widescreen_frame(const gbarecomp::ExtendedViewFrameInfo* frame) {
     const std::uint8_t bg0_prop = iwram[kCurrentRoomEntry - kIwramBase + 1u];
     g_scene.bg0_overlay = (bg0_prop & kBgLz77) != 0;
     g_scene.bg0_spotlight = (bg0_prop == 0x43u || bg0_prop == 0x45u);
+    // RoomEntry.effectY (+0x12): the liquid level, 0xFFFF for none.
+    g_scene.bg0_water = !(bg0_prop & 0x10u) &&
+        read16(iwram + (kCurrentRoomEntry - kIwramBase + 0x12u)) != 0xFFFFu;
     if (g_scene.bg0_spotlight) {
         const std::uint16_t samus_x = read16(iwram + (0x03001244u + 0x16u - kIwramBase));
         const std::uint16_t samus_y = read16(iwram + (0x03001244u + 0x18u - kIwramBase));

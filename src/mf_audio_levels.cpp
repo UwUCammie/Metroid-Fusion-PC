@@ -7,12 +7,16 @@
 #include "recomp_runtime_ui.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
 
 extern "C" void mf_music_set_mix_volumes(int music, int sfx);
+extern "C" int mf_music_now_playing(int* out_ids, int max_players);
+extern "C" const char* mf_music_track_name(int index);
+extern "C" const char* mf_music_track_path(int index);
 
 namespace {
 
@@ -20,6 +24,7 @@ constexpr const char* kMusicKey = "music_volume";
 constexpr const char* kSfxKey = "sfx_volume";
 constexpr const char* kMusicItem = "fusion.music_volume";
 constexpr const char* kSfxItem = "fusion.sfx_volume";
+constexpr const char* kNowPlayingItem = "fusion.now_playing";
 
 std::string g_config_path;
 bool g_active = false;   // solo run (the levels only apply there)
@@ -35,6 +40,10 @@ std::string trim(std::string s) {
 void apply() { mf_music_set_mix_volumes(g_music, g_sfx); }
 
 const RecompRuntimeUiItem kMenuItems[] = {
+    {kNowPlayingItem, "Audio", "Now playing",
+     "The song the game is playing right now, marked when your replacement "
+     "is loaded for it. Read-only.",
+     RECOMP_RUNTIME_UI_TEXT, 0, 0, 0, nullptr, 0, nullptr},
     {kMusicItem, "Audio", "Music volume",
      "Volume of the music, separately from sound effects. Also on the "
      "launcher's Audio page.",
@@ -96,6 +105,26 @@ int mf_audio_levels_ui_get(const char* key, int* value_out) {
                                                : nullptr;
     if (!level) return 0;
     if (value_out) *value_out = *level;
+    return 1;
+}
+
+int mf_audio_levels_ui_get_text(const char* key, char* buf, std::size_t len) {
+    if (!key || !buf || !len || std::strcmp(key, kNowPlayingItem)) return 0;
+    int ids[8] = {};
+    const int n = mf_music_now_playing(ids, 8);
+    int id = -1;
+    for (int i = 0; i < n && id < 0; ++i)
+        if (ids[i] >= 0 && ids[i] < 100) id = ids[i];  // a song first
+    for (int i = 0; i < n && id < 0; ++i)
+        if (ids[i] >= 0) id = ids[i];  // then a sound effect/jingle
+    if (id < 0) {
+        std::snprintf(buf, len, "-- silence --");
+        return 1;
+    }
+    const char* name = mf_music_track_name(id);
+    const char* path = mf_music_track_path(id);
+    std::snprintf(buf, len, "%s%s", name ? name : "Unknown",
+                  path && path[0] ? " (custom)" : "");
     return 1;
 }
 

@@ -16,6 +16,8 @@
 //                      speed (running, or rolling in Morph Ball).
 //   single_wall_jump   During a wall jump, pressing back toward the wall
 //                      returns control at once, so one wall can be climbed.
+//                      Wall jumps also work in Screw Attack, which the
+//                      game otherwise turns off once Space Jump is owned.
 //   zazabi_weapons     Zazabi is hurt by every missile (Super, Ice, Diffusion)
 //                      and every charged beam, not just the Missile and the
 //                      charged Charge Beam.

@@ -26,6 +26,10 @@ inline constexpr unsigned mf_samus_palette_offset = 0x4d28;
 using MfSamusTiles = std::array<std::uint8_t, 128 * 32>;
 
 void mf_skin_begin_rom(const std::uint8_t* rom, std::size_t size);
+// The SA-X's cartridge Samus look (config.ini sax_cartridge_look): without a
+// full-body sax.mfs the SA-X keeps its own sprite unless this is on, which
+// draws it as the cartridge Samus in SA-X colours. Set before mf_skin_begin_rom.
+void mf_skin_set_sax_cartridge_look(bool on);
 void mf_skin_invalidate_cache();
 // Solo: turns the beta life bar overlay on or off (after mf_skin_begin_rom).
 void mf_skin_set_beta_hud(bool enabled);

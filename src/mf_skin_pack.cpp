@@ -467,5 +467,91 @@ bool mf_sax_cartridge_frame(const std::uint8_t* rom, std::size_t rom_size,
     return true;
 }
 
+// Samus's front-facing elevator frame (sSamusAnim_UsingElevator frame 2:
+// sSamusOam_UsingElevator_Frame2 and the frame-2 body/legs graphics; ROM
+// offsets, graphics pointing at tile data with the size bytes before).
+namespace {
+constexpr std::uint32_t kElevatorOam = 0x2cad54;
+constexpr std::uint32_t kElevatorBody = 0x2c7f96;
+constexpr std::uint32_t kElevatorLegs = 0x2c80b8;
+CartridgeFrame elevator_frame;
+const std::uint8_t* elevator_rom = nullptr;
+std::size_t elevator_rom_size = 0;
+}  // namespace
+
+bool mf_sax_pack_elevator_frame(const MfSkinPack& pack,
+                                MfSkinPack::ResolvedFrame& out) {
+    if (!pack.has_frames()) return false;
+    if (pack.find_frame(kElevatorOam, out, kElevatorBody, kElevatorLegs, false))
+        return true;
+    if (pack.find_frame(kElevatorOam, out, kElevatorBody, kElevatorLegs, true))
+        return true;
+    return pack.find_frame(kElevatorOam, out, 0, 0, false);
+}
+
+bool mf_sax_pack_has_elevator_frame(const MfSkinPack& pack) {
+    MfSkinPack::ResolvedFrame out{};
+    return mf_sax_pack_elevator_frame(pack, out);
+}
+
+bool mf_sax_cartridge_elevator_frame(const std::uint8_t* rom,
+                                     std::size_t rom_size,
+                                     MfSkinPack::ResolvedFrame& out) {
+    if (!rom) return false;
+    std::lock_guard<std::mutex> lock(cartridge_mutex);
+    if (elevator_rom != rom || elevator_rom_size != rom_size) {
+        elevator_frame = {};
+        elevator_rom = rom;
+        elevator_rom_size = rom_size;
+    }
+    if (!elevator_frame.done) {
+        elevator_frame.done = true;
+        const MfSaxFrameMap map{0, 0, kElevatorOam, kElevatorBody, kElevatorLegs,
+                                0, 0, 0, 0, 0, 0, 0, 0};
+        build_cartridge_frame(rom, rom_size, map, elevator_frame);
+    }
+    if (!elevator_frame.ok) return false;
+    out = {};
+    out.pixels_4bpp = elevator_frame.pixels.data();
+    out.width = elevator_frame.width;
+    out.height = elevator_frame.height;
+    out.offset_x = elevator_frame.offset_x;
+    out.offset_y = elevator_frame.offset_y;
+    out.hide_arm_cannon = true;
+    out.replace_tile_end = 0;
+    return true;
+}
+
+#include "mf_sax_elevator_art.inc"
+
+bool mf_sax_baked_elevator_frame(MfSkinPack::ResolvedFrame& out, unsigned& scale) {
+    out = {};
+    out.pixels_4bpp = kBakedElevatorPixels;
+    out.width = kBakedElevatorWidth;
+    out.height = kBakedElevatorHeight;
+    out.offset_x = kBakedElevatorOffsetX;
+    out.offset_y = kBakedElevatorOffsetY;
+    out.hide_arm_cannon = true;
+    out.replace_tile_end = 0;
+    scale = kBakedElevatorScale;
+    return true;
+}
+
+bool mf_sax_elevator_pad_pixels(const std::uint8_t* rom, std::size_t rom_size,
+                                std::vector<std::uint8_t>& pixels) {
+    // sArmCannonGfx_Elevator_Top (no size header): the ride pad is the
+    // first four tiles (a 32x8 row), drawn at (-16, -1) from Samus's
+    // origin in 1x pixels.
+    constexpr std::size_t kPadGfx = 0x2de9b0;
+    if (!rom || kPadGfx + 128 > rom_size) return false;
+    // Stored as four VRAM tiles; return row-major 32x8 (stride 16).
+    pixels.assign(128, 0);
+    for (int t = 0; t < 4; ++t)
+        for (int y = 0; y < 8; ++y)
+            for (int b = 0; b < 4; ++b)
+                pixels[y * 16 + t * 4 + b] = rom[kPadGfx + t * 32 + y * 4 + b];
+    return true;
+}
+
 void mf_set_peer_skin(unsigned seat, MfSkinPack pack) { peers.at(seat) = std::move(pack); }
 void mf_clear_peer_skins() { peers = {}; }

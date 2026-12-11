@@ -6,6 +6,7 @@
 #include "mf_sax.h"
 #include "mf_skin.h"
 #include "mf_audio_levels.h"
+#include "mf_replay.h"
 #include "mf_difficulty.h"
 #include "mf_language.h"
 #include "mf_lighting.h"
@@ -59,6 +60,7 @@ bool no_item_freeze = false;
 bool roaming_sax = false;
 int sax_frequency = 1;
 bool sax_monitor = true;
+bool sax_map_icon = true;
 int infection = 0;
 bool infection_radar = true;
 bool fast_save_loading = false;
@@ -126,6 +128,7 @@ void mf_solo_rom_init(const uint8_t* rom, std::size_t size, bool, bool, const ch
     roaming_sax = false;
     sax_frequency = 1;
     sax_monitor = true;
+    sax_map_icon = true;
     infection = 0;
     infection_radar = true;
     fast_save_loading = false;
@@ -153,6 +156,7 @@ void mf_solo_rom_init(const uint8_t* rom, std::size_t size, bool, bool, const ch
             line[16] >= '0' && line[16] <= '3')
             sax_frequency = line[16] - '0';
         if (in_section && line == "sax_monitor = 0") sax_monitor = false;
+        if (in_section && line == "sax_map_icon = 0") sax_map_icon = false;
         if (in_section && line.starts_with("infection = ") && line.size() == 13 &&
             line[12] >= '0' && line[12] <= '4')
             infection = line[12] - '0';
@@ -178,12 +182,13 @@ void mf_solo_rom_init(const uint8_t* rom, std::size_t size, bool, bool, const ch
     mf_radar_init(rom, size);
     // Retail-layout ROMs follow the story's events; randomizers and hacks don't.
     mf_sax_init(rom, size, roaming_sax, sax_frequency, sax_monitor,
-                mf_has_usa_coop_layout(rom, size));
+                mf_has_usa_coop_layout(rom, size), sax_map_icon);
     mf_infection_init(rom, size, infection, infection_radar);
     mf_fast_load_init(rom, size, fast_save_loading);
     mf_skin_set_beta_hud(beta_life_bar);
     mf_tracker_rom_init(rom, size, config_path.c_str(), item_tracker);
     mf_audio_levels_init(config_path.c_str());
+    mf_replay_init(config_path.c_str(), rom, size);  // re-read after the launcher
     mf_extras_init(rom, size, config_path.c_str(), extras);
     mf_difficulty_init(rom, size, difficulty);
     mf_language_init(rom, size, config_path.c_str(), language);

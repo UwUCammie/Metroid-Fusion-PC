@@ -446,6 +446,10 @@ struct Voice {
     double step = 1.0;
     float gain = 0.0f;
     float level = 1.0f;     // cartridge fade / lowered volume
+    float trim_gain = 1.0f; // per-track trim volume (music.ini [MusicTrim])
+    int loop_start_ms = 0, loop_end_ms = 0;
+    double loop_begin = 0.0;  // loop range in source frames (0/length = whole file)
+    double loop_end = 0.0;
     bool loop = false;
     bool waiting = false;   // decode still pending
     bool finished = false;  // one-shot reached its end
@@ -467,6 +471,11 @@ struct StartEvent {
 };
 
 Player g_players[kPlayers];
+
+// Sound id last detected on each player (-1 = silent), for the in-game
+// Audio menu's "Now playing" readout. Written by update_from_guest (guest
+// thread hooks / mix fallback), read by the menu, hence atomic.
+std::atomic<int> g_now_playing[kPlayers];
 
 // --- Music / sound effect levels ---------------------------------------------
 std::atomic<int> g_level_music{100};
@@ -606,9 +615,23 @@ void start_voice(Voice& v, int id, const char* path, uint32_t header) {
     v.path = path;
     v.loop = header_loops(header);
     v.waiting = true;
-    std::fprintf(stderr, "[mf_music] sound %d -> %s (%s)\n", id, path,
-                 v.loop ? "loop" : "once");
-    std::fflush(stderr);
+    int trim_volume = 100, loop_start_ms = 0, loop_end_ms = 0;
+    mf_music_track_trim(id, &trim_volume, &loop_start_ms, &loop_end_ms);
+    v.trim_gain = static_cast<float>(trim_volume) / 100.0f;
+    v.loop_start_ms = loop_start_ms;
+    v.loop_end_ms = loop_end_ms;
+    // Rapid-fire sounds retrigger their replacement many times a second;
+    // logging (and flushing) each restart would spam stderr and hitch the
+    // audio thread for no benefit. Log each sound/file pair once.
+    static int last_logged_id = -1;
+    static std::string last_logged_path;
+    if (id != last_logged_id || path != last_logged_path) {
+        last_logged_id = id;
+        last_logged_path = path;
+        std::fprintf(stderr, "[mf_music] sound %d -> %s (%s)\n", id, path,
+                     v.loop ? "loop" : "once");
+        std::fflush(stderr);
+    }
 }
 
 // Returns false when the voice should be dropped (decode failed).
@@ -619,6 +642,10 @@ bool resolve_voice(Voice& v) {
         case Fetch::Ready:
             v.song = std::move(song);
             v.step = static_cast<double>(v.song->rate) / kOutputRate;
+            v.loop_begin = v.loop_start_ms * static_cast<double>(v.song->rate) / 1000.0;
+            v.loop_end = v.loop_end_ms > 0
+                             ? v.loop_end_ms * static_cast<double>(v.song->rate) / 1000.0
+                             : 0.0;
             v.cursor = 0.0;
             v.gain = 0.0f;
             v.waiting = false;
@@ -647,10 +674,16 @@ bool mix_voice(Voice& v, int16_t* samples, std::size_t frames) {
     if (v.finished || !v.song || v.song->pcm.empty()) return false;
     const std::vector<int16_t>& pcm = v.song->pcm;
     const double length = static_cast<double>(pcm.size());
+    const double end = (v.loop && v.loop_end > v.loop_begin && v.loop_end < length)
+                           ? v.loop_end
+                           : length;
+    const double begin = (v.loop && v.loop_begin > 0.0 && v.loop_begin < end)
+                             ? v.loop_begin
+                             : 0.0;
     for (std::size_t n = 0; n < frames; ++n) {
-        if (v.cursor >= length) {
+        if (v.cursor >= end) {
             if (!v.loop) { v.finished = true; return false; }
-            v.cursor = std::fmod(v.cursor, length);
+            v.cursor = begin + std::fmod(v.cursor - begin, end - begin);
         }
         if (v.releasing) {
             v.gain -= 1.0f / 1280.0f;  // ~20 ms fade-out
@@ -662,7 +695,8 @@ bool mix_voice(Voice& v, int16_t* samples, std::size_t frames) {
         const std::size_t j = (i + 1 < pcm.size()) ? i + 1 : (v.loop ? 0 : i);
         const double frac = v.cursor - static_cast<double>(i);
         const double s = pcm[i] + (pcm[j] - pcm[i]) * frac;
-        float mixed = static_cast<float>(samples[n]) + static_cast<float>(s) * v.gain * v.level;
+        float mixed = static_cast<float>(samples[n]) +
+                      static_cast<float>(s) * v.gain * v.level * v.trim_gain;
         const float over = std::fabs(mixed) - kSoftKnee;
         if (over > 0.0f) {
             const float room = 32767.0f - kSoftKnee;
@@ -694,7 +728,7 @@ void update_from_guest(bool mutate_guest) {
     const int generation = g_level_generation.load();
     if (generation != g_level_applied) {
         g_level_applied = generation;
-        request_volume_recompute();
+        if (mutate_guest) request_volume_recompute();
     }
     const bool lowered =
         (bus_read_u8(kMusicInfo + kMusicInfoVolumeDown) & 0x80) != 0;
@@ -703,7 +737,10 @@ void update_from_guest(bool mutate_guest) {
     for (int p = 0; p < kPlayers; ++p) {
         Player& player = g_players[p];
         const uint32_t track = track_data(p);
-        if (!in_iwram(track)) continue;
+        if (!in_iwram(track)) {
+            g_now_playing[p].store(-1);
+            continue;
+        }
 
         const uint8_t flags = bus_read_u8(track + kTrackFlags);
         const uint8_t state = bus_read_u8(track + kTrackState);
@@ -714,6 +751,7 @@ void update_from_guest(bool mutate_guest) {
             (lowered && is_music_player(p)) ? kScaleLowered : kScaleNormal;
 
         const int id = playing ? resolve_sound(p, header) : -1;
+        g_now_playing[p].store(id);
         if (playing) g_player_is_music[p] = id >= 0 ? id < 100 : p < 2;
         const char* path = id >= 0 ? mf_music_track_path(id) : nullptr;
         const bool replaced = path && path[0];
@@ -777,6 +815,7 @@ void update_from_guest(bool mutate_guest) {
 // unk_491c entry: scale the track's volume scale by the player's level.
 int track_volume_hook(uint32_t, int, ArmCpuState* cpu) {
     if (!cpu) return 0;
+    if (g_netplay_mode) return 0;  // levels are solo-only; netplay never writes guest RAM
     const uint32_t v = cpu->R[0];
     if (!in_iwram(v)) return 0;
     const int p = player_of_variables(v);
@@ -946,9 +985,22 @@ void mix_active_voices(int16_t* samples, std::size_t frames) {
     // 65536 Hz) so level changes can be measured.
     static std::FILE* capture = [] {
         const char* path = std::getenv("MF_AUDIO_CAPTURE");
-        return path && path[0] ? std::fopen(path, "wb") : nullptr;
+        if (!path || !path[0]) return static_cast<std::FILE*>(nullptr);
+        std::FILE* f = std::fopen(path, "wb");
+        if (f) std::setvbuf(f, nullptr, _IOFBF, 1 << 16);
+        return f;
     }();
-    if (capture) std::fwrite(samples, sizeof(int16_t), frames, capture);
+    if (capture) {
+        std::fwrite(samples, sizeof(int16_t), frames, capture);
+        // Flush in chunks so a killed test keeps most of its capture
+        // instead of losing the stdio buffer.
+        static std::size_t captured = 0;
+        captured += frames;
+        if (captured >= 65536) {
+            std::fflush(capture);
+            captured = 0;
+        }
+    }
 }
 
 }  // namespace
@@ -1030,6 +1082,7 @@ extern "C" uint8_t mf_music_netplay_psg_mute_mask(void) {
 
 extern "C" void mf_music_reset_overlay(void) {
     for (Player& player : g_players) player = Player();
+    for (auto& now : g_now_playing) now.store(-1);
     g_tails.clear();
     g_starts.clear();
     g_update_since_mix = false;
@@ -1046,4 +1099,13 @@ extern "C" void mf_music_set_mix_volumes(int music, int sfx) {
     g_level_music = std::clamp(music, 0, 100);
     g_level_sfx = std::clamp(sfx, 0, 100);
     ++g_level_generation;
+}
+
+// Copies the sound id detected on each player (-1 = silent) into out_ids
+// (at most max_players entries) and returns how many were written.
+extern "C" int mf_music_now_playing(int* out_ids, int max_players) {
+    if (!out_ids || max_players <= 0) return 0;
+    const int n = std::min(max_players, kPlayers);
+    for (int i = 0; i < n; ++i) out_ids[i] = g_now_playing[i].load();
+    return n;
 }

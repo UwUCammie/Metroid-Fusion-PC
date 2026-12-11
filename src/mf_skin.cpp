@@ -5,6 +5,7 @@
 #include "mf_beta_hud.h"
 #include "mf_coop.h"
 #include "mf_hooks.h"
+#include "mf_sax.h"
 #include "mf_skin_pack.h"
 #include "runtime_bus_bridge.h"
 
@@ -236,6 +237,10 @@ gba::ObjFullSpriteOverride resolve_local_full_sprite(const gba::GbaBus& bus,
         out.vflip = rf.vflip;
         hide_arm_cannon = mf_skin_hides_cannon(rf.hide_arm_cannon, rf.armed_cannon,
                                                bus.iwram_ptr());
+        // During her own elevator ride the arm-cannon layer is the pad,
+        // not a cannon: never blank it for a pack frame.
+        if (bus.iwram_ptr()[0x1245] == 23)  // gSamusData.pose == SPOSE_USING_ELEVATOR
+            hide_arm_cannon = false;
         if (bus.iwram_ptr()[0x12e4]) {  // gSamusEcho.active
             auto copy = out;
             if (match_body_oam(bus, oam_off, next_slot, copy, next_slot)) echo = copy;
@@ -288,7 +293,7 @@ gba::ObjPresentationView beta_hud_only_view(const Byte* vram, std::uint32_t key)
     return view;
 }
 
-// ---- SA-X enemy (sax.mfs, else the cartridge Samus) ----
+// ---- SA-X enemy (sax.mfs, else the cartridge Samus look, else vanilla) ----
 // gSaXData (iwram): the SA-X's Samus-style body. +0 is on screen when > 1,
 // +1 pose, +4 missiles armed, +0x14 top gfx and +0x20 OAM list pointers.
 constexpr unsigned sax_data_offset = 0x1458;
@@ -298,12 +303,16 @@ constexpr unsigned sax_palette_offset = 0x4d90;
 constexpr unsigned sax_suit_bank = 0x28dddc;
 
 bool g_sax_enabled = false;
+bool g_sax_cartridge_look = false;
 
 struct SaxScaled {
     std::vector<Byte> pixels;
     std::uint16_t width = 0, height = 0;
 };
 std::unordered_map<std::uint64_t, SaxScaled> sax_scaled;
+std::vector<Byte> sax_ride_pixels;
+const Byte* sax_ride_key = nullptr;
+unsigned sax_ride_w = 0, sax_ride_h = 0, sax_ride_scale = 0;
 std::array<Byte, 512> sax_palettes{};
 std::vector<Byte> sax_hires_tiles;
 std::array<Byte, 128 * 32> sax_hires_source{};
@@ -334,6 +343,111 @@ const SaxScaled& sax_rescaled(const MfSkinPack::ResolvedFrame& rf, unsigned from
     return s;
 }
 
+// The front-facing ride art with the elevator pad composited under the
+// feet. Neither the pack frames nor the cartridge body frame carry the
+// pad (in game it rides in Samus's arm-cannon slot, a layer the SA-X has
+// no equivalent of), so it is drawn in here from the cartridge pad tiles
+// at their in-game position (-16, -1, 32x8 in 1x pixels from the origin),
+// expanding the canvas where the pad sticks out past the body art. Pad
+// pixels keep the indices they were drawn with for Samus's suit palette,
+// which the SA-X suit bank shares. Cached single-entry.
+bool sax_composite_pad(const gba::GbaBus& bus, const MfSkinPack::ResolvedFrame& rf,
+                       unsigned k, unsigned scale, gba::ObjFullSpriteOverride& out) {
+    unsigned tw, th;
+    const Byte* src;
+    int off_x, off_y;
+    if (k == scale) {
+        tw = rf.width; th = rf.height; src = rf.pixels_4bpp;
+        off_x = rf.offset_x; off_y = rf.offset_y;
+    } else {
+        const auto& s = sax_rescaled(rf, k, scale);
+        tw = s.width; th = s.height; src = s.pixels.data();
+        off_x = rf.offset_x * static_cast<int>(scale) / static_cast<int>(k);
+        off_y = rf.offset_y * static_cast<int>(scale) / static_cast<int>(k);
+    }
+    if (!src || !tw || !th) return false;
+    const int iscale = static_cast<int>(scale);
+    const int fx0 = off_x, fy0 = off_y;
+    const int fx1 = fx0 + static_cast<int>(tw), fy1 = fy0 + static_cast<int>(th);
+    const int nx0 = std::min(fx0, -16 * iscale), ny0 = std::min(fy0, -1 * iscale);
+    const int nx1 = std::max(fx1, 16 * iscale), ny1 = std::max(fy1, 7 * iscale);
+    const unsigned nw = static_cast<unsigned>(nx1 - nx0);
+    const unsigned nh = static_cast<unsigned>(ny1 - ny0);
+    if (sax_ride_key != src || sax_ride_w != nw || sax_ride_h != nh ||
+        sax_ride_scale != scale) {
+        std::vector<std::uint8_t> pad;
+        if (!mf_sax_elevator_pad_pixels(bus.rom_ptr(), bus.rom_size(), pad))
+            return false;
+        const std::size_t stride = (nw + 1u) / 2u;
+        const std::size_t src_stride = (tw + 1u) / 2u;
+        sax_ride_pixels.assign(stride * nh, 0);
+        for (unsigned y = 0; y < th; ++y)
+            for (unsigned x = 0; x < tw; ++x) {
+                const Byte b = src[y * src_stride + x / 2];
+                const unsigned c = (x & 1) ? (b >> 4) : (b & 15);
+                if (!c) continue;
+                const unsigned dx = static_cast<unsigned>(fx0 - nx0) + x;
+                const unsigned dy = static_cast<unsigned>(fy0 - ny0) + y;
+                Byte& dst = sax_ride_pixels[dy * stride + dx / 2];
+                dst = static_cast<Byte>((dx & 1) ? ((dst & 0x0F) | (c << 4))
+                                                : ((dst & 0xF0) | c));
+            }
+        const int pad_x = -16 * iscale - nx0, pad_y = -1 * iscale - ny0;
+        // Remap pad colours by nearest match from the Fusion suit row
+        // (the palette the pad tiles were drawn for) into the SA-X suit
+        // bank: indices 1-2 are black/orange there and would swallow
+        // most of the pad against the dark shaft.
+        std::uint8_t pad_map[16];
+        for (unsigned n = 0; n < 16; ++n) pad_map[n] = static_cast<std::uint8_t>(n);
+        if (bus.rom_ptr() && bus.rom_size() >= 0x28dddc + 32) {
+            const Byte* from = bus.rom_ptr() + 0x28dd7c;  // Fusion suit row 0
+            const Byte* to = bus.rom_ptr() + 0x28dddc;    // SA-X suit bank
+            auto chan = [](const Byte* bank, unsigned i, unsigned shift) {
+                return static_cast<int>(((bank[i * 2] | (bank[i * 2 + 1] << 8)) >> shift) & 31);
+            };
+            for (unsigned n = 1; n < 16; ++n) {
+                const int r = chan(from, n, 0), g = chan(from, n, 5), b = chan(from, n, 10);
+                int best = 1, best_d = 0x7fffffff;
+                for (unsigned m = 1; m < 16; ++m) {
+                    const int dr = chan(to, m, 0) - r, dg = chan(to, m, 5) - g,
+                              db = chan(to, m, 10) - b;
+                    const int d = dr * dr + dg * dg + db * db;
+                    if (d < best_d) { best_d = d; best = static_cast<int>(m); }
+                }
+                pad_map[n] = static_cast<std::uint8_t>(best);
+            }
+        }
+        for (int py = 0; py < 8; ++py)
+            for (int px = 0; px < 32; ++px) {
+                const Byte b = pad[py * 16 + px / 2];
+                unsigned c = (px & 1) ? (b >> 4) : (b & 15);
+                if (!c) continue;
+                c = pad_map[c];
+                for (int dy = 0; dy < iscale; ++dy)
+                    for (int dx = 0; dx < iscale; ++dx) {
+                        const int x = pad_x + px * iscale + dx;
+                        const int y = pad_y + py * iscale + dy;
+                        if (x < 0 || y < 0 || static_cast<unsigned>(x) >= nw ||
+                            static_cast<unsigned>(y) >= nh)
+                            continue;
+                        Byte& dst = sax_ride_pixels[y * stride + x / 2];
+                        dst = static_cast<Byte>((x & 1) ? ((dst & 0x0F) | (c << 4))
+                                                       : ((dst & 0xF0) | c));
+                    }
+            }
+        sax_ride_key = src;
+        sax_ride_w = nw;
+        sax_ride_h = nh;
+        sax_ride_scale = scale;
+    }
+    out.pixels_4bpp = sax_ride_pixels.data();
+    out.width = static_cast<std::uint16_t>(nw);
+    out.height = static_cast<std::uint16_t>(nh);
+    out.offset_x = static_cast<std::int16_t>(nx0);
+    out.offset_y = static_cast<std::int16_t>(ny0);
+    return true;
+}
+
 // Draws Samus-style art over the SA-X: an extra full sprite that replaces the
 // SA-X body's own OAM entries, in the SA-X suit colours (the pack's, else the
 // cartridge's; faded like the game's SA-X palette) at palette bank `bank`. The
@@ -354,6 +468,10 @@ bool sax_full_sprite(const gba::GbaBus& bus, const Byte* obj_pal, unsigned scale
     static unsigned prev_oam = 0, prev_gfx = 0;
     static bool prev_armed = false;
     const bool armed = sax[4] != 0;
+    // Riding an elevator in: no pack and no cartridge look still draws,
+    // because the game's SA-X has no front-facing elevator frame at all.
+    const bool riding = mf_sax_elevator_riding();
+    if (!pack.has_frames() && !g_sax_cartridge_look && !riding) return false;
     MfSkinPack::ResolvedFrame rf{};
     unsigned next_slot = 0;
     unsigned k = 1;   // the art's pixels per GBA pixel
@@ -363,7 +481,28 @@ bool sax_full_sprite(const gba::GbaBus& bus, const Byte* obj_pal, unsigned scale
         else return false;
         return match_body_oam(bus, o, 0, out, next_slot, 0x1000u, 0x03ffu);
     };
-    if (try_frame(oam, gfx, armed)) {
+    if (riding) {
+        // Front-facing elevator frame instead of the side-facing standing
+        // frame the game's SA-X pose is showing: the SA-X pack's own
+        // elevator art when it has it, else the frame baked in from the
+        // author's sprite pack (mf_sax_baked_elevator_frame) — never the
+        // cartridge Samus sprite. The pad is composited under the feet
+        // below (neither art carries it) and the game's pad sprite is
+        // hidden for the ride (mf_sax). The OAM matched (and hidden) is
+        // still the SA-X's own, so the anchor and slot range come from
+        // that list. Colours stay the vanilla SA-X suit's either way.
+        if (pack.has_frames() && mf_sax_pack_elevator_frame(pack, rf))
+            k = pack.scale();
+        else if (!mf_sax_baked_elevator_frame(rf, k))
+            return false;
+        if (!match_body_oam(bus, oam, 0, out, next_slot, 0x1000u, 0x03ffu) &&
+            (!prev_oam ||
+             !match_body_oam(bus, prev_oam, 0, out, next_slot, 0x1000u, 0x03ffu)))
+            return false;
+        prev_oam = oam;
+        prev_gfx = gfx;
+        prev_armed = armed;
+    } else if (try_frame(oam, gfx, armed)) {
         prev_oam = oam;
         prev_gfx = gfx;
         prev_armed = armed;
@@ -381,7 +520,9 @@ bool sax_full_sprite(const gba::GbaBus& bus, const Byte* obj_pal, unsigned scale
     out.replace_tile_end = 0;
     out.hflip = rf.hflip;
     out.vflip = rf.vflip;
-    if (k == scale) {
+    if (riding) {
+        if (!sax_composite_pad(bus, rf, k, scale, out)) return false;
+    } else if (k == scale) {
         out.pixels_4bpp = rf.pixels_4bpp;
         out.width = rf.width;
         out.height = rf.height;
@@ -399,7 +540,9 @@ bool sax_full_sprite(const gba::GbaBus& bus, const Byte* obj_pal, unsigned scale
         std::copy_n(obj_pal + bank * 32, 32, colours);
         return true;
     }
-    const Byte* suit = pack.find(MfSkinPack::palette_key | sax_suit_bank);
+    // During the ride the colours are the vanilla SA-X suit's, whatever
+    // pack colours the front-facing art came with.
+    const Byte* suit = riding ? nullptr : pack.find(MfSkinPack::palette_key | sax_suit_bank);
     if (!suit) {
         if (bus.rom_size() < sax_suit_bank + 32) return false;
         suit = bus.rom_ptr() + sax_suit_bank;
@@ -554,6 +697,9 @@ void mf_skin_invalidate_cache() {
     local.indexed_rom_size = 0;
     local.rom_tile_index_built = false;
     sax_scaled.clear();
+    sax_ride_key = nullptr;
+    sax_ride_pixels.clear();
+    sax_ride_w = sax_ride_h = sax_ride_scale = 0;
     sax_hires_scale = 0;
 }
 
@@ -570,12 +716,17 @@ void mf_skin_begin_rom(const Byte* rom, std::size_t size) {
     const bool usa_based = rom && size >= 0xB0 && std::memcmp(rom + 0xAC, "AMTE", 4) == 0;
     g_skin_enabled = !mf_local_skin().empty() &&
         (mf_has_usa_coop_layout(rom, size) || mf_is_mars_rom(rom, size) || usa_based);
-    // The SA-X is always drawn as Samus-style art (the cartridge Samus unless
-    // sax.mfs has its own), in the USA layout the frame table is keyed on.
+    // The SA-X draw runs on the USA layout the frame table is keyed on,
+    // gated inside sax_full_sprite: vanilla unless a pack, the cartridge
+    // Samus look, or the elevator ride (front-facing frame) asks for art.
     g_sax_enabled = mf_has_usa_coop_layout(rom, size) || usa_based;
     mf_beta_hud_set_enabled(false);
     gba::g_obj_presentation_provider =
         g_skin_enabled || g_sax_enabled ? samus_obj_view : nullptr;
+}
+
+void mf_skin_set_sax_cartridge_look(bool on) {
+    g_sax_cartridge_look = on;
 }
 
 void mf_skin_set_beta_hud(bool enabled) {

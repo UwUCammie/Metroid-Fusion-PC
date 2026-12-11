@@ -11,9 +11,11 @@
 // Called from mf_solo_rom_init: reads the saved levels and applies them.
 void mf_audio_levels_init(const char* config_path);
 
-// In-game menu entries (Audio > Music volume / Sound effects volume).
+// In-game menu entries (Audio > Now playing / Music volume / Sound effects
+// volume).
 const void* mf_audio_levels_menu_items(std::size_t* count);
 int mf_audio_levels_ui_get(const char* key, int* value_out);
+int mf_audio_levels_ui_get_text(const char* key, char* buf, std::size_t len);
 int mf_audio_levels_ui_set(const char* key, int value);
 int mf_audio_levels_ui_enabled(const char* key);
 

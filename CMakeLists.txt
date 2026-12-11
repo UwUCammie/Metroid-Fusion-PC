@@ -20,6 +20,36 @@ set(GBARECOMP_RUNTIME_UI_ROOT "${RECOMP_UI_ROOT}" CACHE PATH "In-game settings m
 set(GBARECOMP_SELFHEAL_RECOMPILE_DEFAULT OFF CACHE BOOL "Use interpreter fallback without a host compiler" FORCE)
 set(GBARECOMP_NETPLAY ON CACHE BOOL "Build the two-to-four-player netplay adapter" FORCE)
 add_subdirectory("${GBARECOMP_ROOT}" framework EXCLUDE_FROM_ALL)
+# EXCLUDE_FROM_ALL above keeps the framework's test and peer executables out
+# of the default build, which leaves ctest unable to find them. Put the
+# executables the registered tests run back into the default build (the
+# release build names its target explicitly and is unaffected).
+# The netplay view/launch tests exercise the runtime UI, whose ImGui core
+# lives in game_launcher_ui in this build configuration (defined below;
+# CMake resolves the later-created target at generate time).
+if(TARGET multiplayer_view_tests)
+    target_link_libraries(multiplayer_view_tests PRIVATE game_launcher_ui)
+endif()
+if(TARGET multiplayer_launch_tests)
+    target_link_libraries(multiplayer_launch_tests PRIVATE game_launcher_ui)
+endif()
+foreach(MF_TARGET IN ITEMS
+        armv4t_tests audio_drc_tests bus_tests codegen_shards_tests
+        codegen_tests color_lut_tests config_overlay_smoke decoder_smoke
+        diagnostic_capture_tests dma_tests function_finder_tests gpio_tests
+        heal_gate_tests interpreter_smoke irq_tests link_branch_tests
+        link_tests mod_audio_tests mod_state_tests multiplayer_launch_tests
+        multiplayer_match_peer multiplayer_netplay_peer
+        multiplayer_netplay_tests multiplayer_session_tests
+        multiplayer_view_tests ppu_smoke_tests presentation_layout_tests
+        recompile_config_tests rtc_tests save_config_tests
+        selfheal_cluster_test symbol_lookup_smoke thumb_tests timer_tests
+        touch_input_tests wireless_tests)
+    if(TARGET "${MF_TARGET}")
+        set_property(TARGET "${MF_TARGET}" PROPERTY EXCLUDE_FROM_ALL OFF)
+    endif()
+endforeach()
+unset(MF_TARGET)
 
 # Optimize calls between the interpreter, scheduler, and devices in GNU release builds.
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
@@ -39,7 +69,7 @@ set_property(TARGET gbarecomp_runtime PROPERTY COMPILE_DEFINITIONS ${RUNTIME_DEF
 
 add_executable(MetroidFusionRecomp src/main.cpp src/mf_solo.cpp src/mf_widescreen.cpp
     src/mf_quit.cpp src/mf_skin.cpp src/mf_music_playback.cpp src/mf_sax.cpp
-    src/mf_fast_load.cpp src/mf_beta_hud.cpp src/mf_tracker.cpp src/mf_audio_levels.cpp
+    src/mf_fast_load.cpp src/mf_beta_hud.cpp src/mf_tracker.cpp src/mf_audio_levels.cpp src/mf_replay.cpp
     src/mf_extras.cpp src/mf_radar.cpp src/mf_infection.cpp src/mf_difficulty.cpp
     src/mf_difficulty_select.cpp src/mf_language.cpp src/mf_qol.cpp src/mf_lighting.cpp
     "${GBARECOMP_ROOT}/tools/bios_smoke/dispatch_stub.cpp")
@@ -112,6 +142,10 @@ add_custom_command(TARGET MetroidFusionRecomp POST_BUILD
         "$<TARGET_FILE_DIR:MetroidFusionRecomp>/assets/img/fusion_cart_unknown.png"
     # Navigation Room theme fonts (SIL OFL 1.1, licenses alongside).
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:MetroidFusionRecomp>/assets/fonts"
+    # Detailed sector maps the run-replay viewer draws its route over.
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/maps"
+        "$<TARGET_FILE_DIR:MetroidFusionRecomp>/assets/maps"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Rajdhani-SemiBold.ttf"
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Rajdhani-OFL.txt"
@@ -125,11 +159,18 @@ target_compile_definitions(launcher_contract PRIVATE RECOMP_LAUNCHER)
 target_include_directories(launcher_contract PRIVATE "${GBARECOMP_ROOT}/src/runtime" "${RECOMP_UI_ROOT}/src" "${RECOMP_UI_ROOT}/src/common")
 target_link_libraries(launcher_contract PRIVATE game_launcher_ui gbarecomp_gba)
 
-add_executable(mf_sprites_test tests/mf_sprites_test.cpp)
+add_executable(mf_sprites_test tests/mf_sprites_test.cpp src/mf_replay.cpp
+    "${GBARECOMP_ROOT}/src/gba/sha1.cpp")
 target_include_directories(mf_sprites_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
-    "${RECOMP_UI_ROOT}/src")
+    "${RECOMP_UI_ROOT}/src"
+    "${RECOMP_UI_ROOT}/src/common")
 target_link_libraries(mf_sprites_test PRIVATE game_launcher_ui)
+add_test(NAME mf_sprites_test COMMAND mf_sprites_test)
+# The test finds tools/samus/layout.tsv beside the EXE or in the working
+# directory; run it from the source tree so a fresh build dir works too.
+set_tests_properties(mf_sprites_test PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
 add_executable(mf_music_playback_test tests/mf_music_playback_test.cpp
     src/mf_music_playback.cpp src/mf_audio_decode.cpp src/stb_vorbis.c)
@@ -185,7 +226,7 @@ if(GBARECOMP_NETPLAY)
     add_executable(mf_coop_features_test tests/mf_coop_features_test.cpp src/mf_skin.cpp
         src/mf_beta_hud.cpp src/mf_coop.cpp src/mf_quit.cpp src/mf_music_playback.cpp
         src/mf_widescreen.cpp src/mf_solo.cpp src/mf_sax.cpp src/mf_fast_load.cpp
-        src/mf_tracker.cpp src/mf_audio_levels.cpp src/mf_extras.cpp src/mf_radar.cpp
+        src/mf_tracker.cpp src/mf_audio_levels.cpp src/mf_replay.cpp src/mf_extras.cpp src/mf_radar.cpp
         src/mf_infection.cpp src/mf_difficulty.cpp src/mf_difficulty_select.cpp src/mf_language.cpp
         src/mf_qol.cpp src/mf_lighting.cpp "${GBARECOMP_ROOT}/tools/bios_smoke/dispatch_stub.cpp")
     target_include_directories(mf_coop_features_test PRIVATE src

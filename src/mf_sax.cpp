@@ -51,6 +51,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <vector>
+
+#include "mf_sax_rooms.inc"
 
 namespace {
 
@@ -68,6 +71,7 @@ constexpr uint32_t kSaXArcCodeEnd = 0x08019C28;
 constexpr uint32_t kEventPowerBombsDownloaded = 0x08060CC0;
 constexpr uint32_t kEventEngagedSaXArc = 0x08060CA8;
 constexpr uint32_t kFadeToTrack = 0x0800372C;  // unk_372c(timer, track, priority)
+constexpr uint32_t kElevatorPad = 0x080473BC;  // ElevatorPad AI
 // Return trap for host-initiated guest calls: an address inside the cartridge
 // header logo, which the game never executes.
 constexpr uint32_t kReturnTrap = 0x08000010;
@@ -361,6 +365,7 @@ enum Spawn : uint8_t {
     kFollowOpen = 4,      // vertical / no-hatch passage (no door-opening beam)
     kFollowElevator = 5,  // waiting in elevator shaft after Samus rode elevator
     kElevatorRide = 6,    // riding the elevator pad smoothly into the room
+    kEnterDoor = 7,       // just stepped through a door into Samus's room
 };
 
 #pragma pack(push, 1)
@@ -406,6 +411,9 @@ struct State {
     uint8_t boss_saved;    // gBossWork2/3 are saved below while SaXBoss runs
     uint8_t boss_work2, boss_work3;
     uint8_t shoot_cooldown;  // brief sprint window between Ice Beam shots
+    // Door-follow entry snapshot (added last, older states read zero).
+    uint16_t entry_x, entry_y;  // Samus's entry point in this room
+    uint8_t entry_fix;          // park at the door entry while waiting
 };
 #pragma pack(pop)
 // mf_infection.cpp's state starts at 0x02035EA0.
@@ -730,7 +738,21 @@ bool find_elevator_pad(uint16_t* out_x, uint16_t* out_y, uint8_t* out_dir) {
     }
     if (best_x < 0) return false;
     *out_x = static_cast<uint16_t>(best_x * 64 + 32);
-    *out_y = static_cast<uint16_t>(best_y * 64);  // standing on top of elevator block
+    // Stand on the nearest floor surface in the pad's column: the
+    // elevator behavior block is not necessarily the surface block (it
+    // can sit in the block above the floor or below its top), and
+    // ending the ride a block under the surface makes the SA-X pop out
+    // of the ground when its running collision resolves.
+    int floor_y = best_y, floor_d = 1 << 20;
+    for (int y = 0; y < m.h; ++y) {
+        if (!m.floor(best_x, y)) continue;
+        const int d = std::abs(y - best_y);
+        if (d < floor_d) {
+            floor_d = d;
+            floor_y = y;
+        }
+    }
+    *out_y = static_cast<uint16_t>(floor_y * 64);
     if (out_dir) {
         // ElevatorDown pad sits at the top of a shaft (riders arrive going UP=1);
         // ElevatorUp pad sits at the bottom of a shaft (riders arrive going DOWN=2).
@@ -956,6 +978,57 @@ bool is_room_tile(int x, int y) {
     return (r16(gMinimapData + 2u * static_cast<uint32_t>(y * kMapDim + x)) & 0x3FF) != 0xA0;
 }
 
+// Rooms (generated graph, mf_sax_rooms.inc) covering a minimap tile in
+// this area. The schematic minimap stacks rooms, so a tile can belong to
+// several rooms; callers treat any matching assignment as valid.
+int sax_rooms_of_tile(int area, int x, int y, int* out, int max_out) {
+    if (area < 0 || area > 6) return 0;
+    const unsigned begin = mf_sax_rooms::kRoomOffsets[area];
+    const unsigned end = mf_sax_rooms::kRoomOffsets[area + 1];
+    int n = 0;
+    for (unsigned i = begin; i < end; ++i) {
+        const auto& r = mf_sax_rooms::kRooms[i];
+        if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h && n < max_out)
+            out[n++] = static_cast<int>(i - begin);
+    }
+    return n;
+}
+
+bool sax_in_door_tiles(const mf_sax_rooms::DoorEdge& e, bool side_b, int x, int y) {
+    const int x0 = side_b ? e.tbx0 : e.tax0, x1 = side_b ? e.tbx1 : e.tax1;
+    const int y0 = side_b ? e.tby0 : e.tay0, y1 = side_b ? e.tby1 : e.tay1;
+    return x >= x0 && x <= x1 && y >= y0 && y <= y1;
+}
+
+// May the hunter step between these minimap tiles? Only within a room, or
+// across a real door connection (at its door tiles) between rooms.
+bool sax_can_step(int area, int x1, int y1, int x2, int y2) {
+    int ra[4], rb[4];
+    const int na = sax_rooms_of_tile(area, x1, y1, ra, 4);
+    const int nb = sax_rooms_of_tile(area, x2, y2, rb, 4);
+    if (na == 0 || nb == 0) return true;  // no graph data: keep old behaviour
+    for (int i = 0; i < na; ++i)
+        for (int j = 0; j < nb; ++j)
+            if (ra[i] == rb[j]) return true;
+    for (const auto& e : mf_sax_rooms::kDoors) {
+        for (int i = 0; i < na; ++i) {
+            for (int j = 0; j < nb; ++j) {
+                const bool ab = e.area_a == area && e.room_a == ra[i] &&
+                                e.area_b == area && e.room_b == rb[j];
+                const bool ba = e.area_b == area && e.room_b == ra[i] &&
+                                e.area_a == area && e.room_a == rb[j];
+                // Connected rooms may step between tiles directly. (The
+                // exact door-tile adjacency is not required: on the
+                // schematic minimap the two rooms' door tiles are not
+                // always neighbours, and requiring them fragmented the
+                // graph so the hunter could never reach Samus.)
+                if (ab || ba) return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool samus_tile(int* x, int* y) {
     *x = r8(gMinimapX);
     *y = r8(gMinimapY);
@@ -974,11 +1047,49 @@ void place_hunter(State& s) {
     int sx, sy;
     if (!samus_tile(&sx, &sy)) return;
     const Rect here = room_rect();
+    const int area = r8(gCurrentArea);
+    // Tiles reachable from Samus's room under the door graph, so the
+    // hunter never starts in a component it cannot leave.
+    bool reach[kMapDim * kMapDim] = {};
+    {
+        uint16_t queue[kMapDim * kMapDim];
+        int qh = 0, qt = 0;
+        auto seed = [&](int x, int y) {
+            if (x < 0 || y < 0 || x >= kMapDim || y >= kMapDim) return;
+            if (here.contains(x, y) || !is_room_tile(x, y)) return;
+            const int idx = y * kMapDim + x;
+            if (reach[idx]) return;
+            reach[idx] = true;
+            queue[qt++] = static_cast<uint16_t>(idx);
+        };
+        for (int y = here.y - 1; y <= here.y + here.h; ++y)
+            for (int x = here.x - 1; x <= here.x + here.w; ++x)
+                if (x == here.x - 1 || x == here.x + here.w || y == here.y - 1 ||
+                    y == here.y + here.h)
+                    seed(x, y);
+        static constexpr int kDirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+        while (qh < qt) {
+            const int idx = queue[qh++];
+            const int x = idx % kMapDim, y = idx / kMapDim;
+            for (const auto& d : kDirs) {
+                const int nx = x + d[0], ny = y + d[1];
+                if (nx < 0 || ny < 0 || nx >= kMapDim || ny >= kMapDim) continue;
+                if (here.contains(nx, ny) || !is_room_tile(nx, ny)) continue;
+                const int nidx = ny * kMapDim + nx;
+                if (reach[nidx] || !sax_can_step(area, x, y, nx, ny)) continue;
+                reach[nidx] = true;
+                queue[qt++] = static_cast<uint16_t>(nidx);
+            }
+        }
+    }
     int far_x = -1, far_y = -1, far_d = -1, n = 0, px = -1, py = -1;
+    int any_far_x = -1, any_far_y = -1, any_far_d = -1;
     for (int y = 0; y < kMapDim; ++y) {
         for (int x = 0; x < kMapDim; ++x) {
             if (!is_room_tile(x, y) || here.contains(x, y)) continue;
             const int d = std::abs(x - sx) + std::abs(y - sy);
+            if (d > any_far_d) { any_far_d = d; any_far_x = x; any_far_y = y; }
+            if (!reach[y * kMapDim + x]) continue;
             if (d > far_d) { far_d = d; far_x = x; far_y = y; }
             if (d >= g_pace->place_min && next_random(s) % static_cast<uint32_t>(++n) == 0) {
                 px = x;
@@ -987,6 +1098,7 @@ void place_hunter(State& s) {
         }
     }
     if (px < 0) { px = far_x; py = far_y; }
+    if (px < 0) { px = any_far_x; py = any_far_y; }
     if (px < 0) return;
     s.hunting = 1;
     s.hunt_area = r8(gCurrentArea);
@@ -1035,12 +1147,20 @@ void step_hunter(State& s) {
     const Rect here = room_rect();
     const mf_sax_ai::MapRect samus_room{here.x, here.y, here.w, here.h};
     int nx = s.hunt_x, ny = s.hunt_y;
-    if (!mf_sax_ai::choose_sector_step(
+    if (!mf_sax_ai::choose_sector_step_ex(
             s.hunt_x, s.hunt_y, s.prev_hunt_x, s.prev_hunt_y,
             sx, sy, s.samus_mdx, s.samus_mdy, samus_room,
             static_cast<int>(g_pace->bias), next_random(s),
-            [](int x, int y) { return is_room_tile(x, y); }, &nx, &ny))
+            [](int x, int y) { return is_room_tile(x, y); },
+            [&](int x1, int y1, int x2, int y2) {
+                return sax_can_step(s.hunt_area, x1, y1, x2, y2);
+            },
+            &nx, &ny)) {
+        // Trapped (no legal step from this tile under the door graph):
+        // re-place the hunter instead of freezing it off-map forever.
+        place_hunter(s);
         return;
+    }
     if (nx != s.hunt_x || ny != s.hunt_y) {
         s.prev_hunt_x = s.hunt_x;
         s.prev_hunt_y = s.hunt_y;
@@ -1052,11 +1172,70 @@ void step_hunter(State& s) {
     }
 }
 
-// Once a frame while the SA-X is between encounters.
+// While chasing but between rooms, the hunter steps along real door
+// connections; when it stands on the door tile into Samus's room it
+// steps through that door into her room (spawned in it) instead of
+// waiting for her to leave and re-enter.
+bool try_enter_samus_room(State& s) {
+    if (s.present || s.spawn != kNoSpawn || s.mode != kChasing) return false;
+    const int area = r8(gCurrentArea);
+    if (s.hunt_area != area) return false;
+    const int room = r8(gCurrentRoom);
+    int hunt_rooms[4];
+    const int hn = sax_rooms_of_tile(area, s.hunt_x, s.hunt_y, hunt_rooms, 4);
+    const mf_sax_rooms::DoorEdge* found = nullptr;
+    bool from_a = false;
+    for (int i = 0; i < hn && !found; ++i) {
+        if (hunt_rooms[i] == room) continue;
+        for (const auto& e : mf_sax_rooms::kDoors) {
+            if (e.tax0 == 255) continue;  // elevators handled by room-load plans
+            const bool ab = e.area_a == area && e.room_a == hunt_rooms[i] &&
+                            e.area_b == area && e.room_b == room &&
+                            sax_in_door_tiles(e, false, s.hunt_x, s.hunt_y);
+            const bool ba = e.area_b == area && e.room_b == hunt_rooms[i] &&
+                            e.area_a == area && e.room_a == room &&
+                            sax_in_door_tiles(e, true, s.hunt_x, s.hunt_y);
+            if (ab || ba) {
+                found = &e;
+                from_a = ab;
+                break;
+            }
+        }
+    }
+    if (!found) return false;
+    bool kill = false;
+    if (!make_room_for_sax(&kill) || !spawn_sprite()) {
+        // Room cannot currently take it (protected sprites in the SA-X
+        // rows, or no free slot): stay in hunt/chase and retry on a
+        // later step instead of dropping the chase entirely.
+        if (g_debug)
+            std::fprintf(stderr, "[sax] door entry blocked this step\n");
+        return false;
+    }
+    s.present = 1;
+    s.spawn = kEnterDoor;
+    s.kill = kill ? 1 : 0;
+    s.area = static_cast<uint8_t>(area);
+    s.room = static_cast<uint8_t>(room);
+    s.entry_x = from_a ? found->entry_bx : found->entry_ax;
+    s.entry_y = from_a ? found->entry_by : found->entry_ay;
+    s.entry_fix = 0;
+    s.last_seen_x = r16(kSamusX);
+    s.last_seen_y = r16(kSamusY);
+    s.music = 1;
+    if (g_debug)
+        std::fprintf(stderr, "[sax] entering Samus's room through door at (%u,%u)\n",
+                     s.entry_x, s.entry_y);
+    return true;
+}
+
+// Once a frame while the SA-X is between encounters (or between rooms
+// while chasing).
 void tick_hunter(State& s) {
     if (!g_roaming || r8(gEscapeStatus) || dormant(s)) return;
     update_samus_heading(s);
-    if (s.mode != kNone || s.timer) return;
+    const bool chase_absent = s.mode == kChasing && !s.present && s.spawn == kNoSpawn;
+    if (!chase_absent && (s.mode != kNone || s.timer)) return;
     const uint8_t area = r8(gCurrentArea);
     if (!s.hunting || s.hunt_area != area) {
         place_hunter(s);
@@ -1067,6 +1246,7 @@ void tick_hunter(State& s) {
         return;
     }
     s.hunt_step = static_cast<uint16_t>(g_pace->step);
+    if (chase_absent && try_enter_samus_room(s)) return;
     step_hunter(s);
 }
 
@@ -1369,6 +1549,7 @@ int on_room_load(uint32_t, int, ArmCpuState*) {
 
     s.present = 0;
     s.spawn = kNoSpawn;
+    s.entry_fix = 0;
     s.kill = 0;
     g_nav_cache = {};
     const bool escape = r8(gEscapeStatus) != 0;
@@ -1400,7 +1581,7 @@ int on_room_load(uint32_t, int, ArmCpuState*) {
             lose(s);
         } else if (via_elevator) {
             plan = kFollowElevator;
-            s.follow_wait = static_cast<uint16_t>(std::clamp<uint32_t>(gap, 75u, 180u));
+            s.follow_wait = static_cast<uint16_t>(std::clamp<uint32_t>(gap, 45u, 120u));
             uint16_t ex = r16(kSamusX), ey = r16(kSamusY);
             uint8_t edir = r8(gElevatorDirection);
             uint8_t pad_dir = 0;
@@ -1409,10 +1590,37 @@ int on_room_load(uint32_t, int, ArmCpuState*) {
             s.spawn_x = ex;
             s.spawn_y = ey;
             s.elev_dir = edir;
+        } else if (!was_present || dx + 2 * dy > 512) {
+            // It never reached this door (absent abstractly, or too far
+            // behind in the previous room): do not warp it in behind
+            // Samus. It stays abstract where it was (its hunt tile
+            // tracks it there) and the hunter steps it through the door
+            // graph, entering through the door when it actually arrives.
+            s.hunting = 1;
+            if (g_debug)
+                std::fprintf(stderr, "[sax] too far behind at door (dist=%u); keeps hunting\n",
+                             dx + 2 * dy);
         } else {
             const uint8_t door_type = r8(gLastDoorProperties) & 0x0Fu;
             plan = (door_type == 2u) ? kFollowOpen : kFollow;
-            s.follow_wait = static_cast<uint16_t>(gap);
+            // Enter promptly instead of holding hidden in the doorway:
+            // the gap still scales the wait, capped well under a second
+            // of extra chase time on top of the door-open sequence.
+            s.follow_wait = static_cast<uint16_t>(std::clamp<uint32_t>(gap, 12u, 45u));
+            // Snapshot the door entry point stock computed for this
+            // room (gSaXSpawnPosition, half a block back from Samus's
+            // entry): while waiting, the SA-X is parked there instead
+            // of wherever it was in the previous room (after an
+            // elevator ride that is the pad, which can be inside this
+            // room's geometry and makes it surface through the ground).
+            s.spawn_x = r16(gSaXSpawnPosition);
+            s.spawn_y = r16(gSaXSpawnPosition + 2);
+            s.entry_x = r16(kSamusX);
+            s.entry_y = r16(kSamusY);
+            s.entry_fix = 1;
+            if (g_debug)
+                std::fprintf(stderr, "[sax] door follow plan=%u entry=(%u,%u) spawn=(%u,%u)\n",
+                             plan, s.entry_x, s.entry_y, s.spawn_x, s.spawn_y);
         }
     } else if (s.mode == kLingering) {
         if (s.area == area && s.room == room && !escape && !room_blocks_wandering()) plan = kWander;
@@ -1423,8 +1631,79 @@ int on_room_load(uint32_t, int, ArmCpuState*) {
     }
 
     const bool is_follow_plan = (plan == kFollow || plan == kFollowOpen || plan == kFollowElevator);
-    if (plan != kNoSpawn && !is_follow_plan && !pick_spawn(s))
-        plan = kNoSpawn;
+    if (plan != kNoSpawn && !is_follow_plan) {
+        // Wander encounters come through a door instead of materialising
+        // at a random floor spot: from the connecting door of its
+        // previous abstract room, else its nearest door, else (cross-area)
+        // the elevator pad. Reloads in place put it back where it was.
+        bool placed = false;
+        if (plan == kWanderQuiet && was_present && s.sax_x) {
+            s.spawn_x = s.sax_x;
+            s.spawn_y = s.sax_y;
+            placed = true;
+        } else {
+            if (s.hunt_area == area) {
+                int prev_rooms[4];
+                const int pn = sax_rooms_of_tile(area, s.prev_hunt_x, s.prev_hunt_y,
+                                                 prev_rooms, 4);
+                for (int i = 0; i < pn && !placed; ++i) {
+                    if (prev_rooms[i] == room) continue;
+                    for (const auto& e : mf_sax_rooms::kDoors) {
+                        if (e.tax0 == 255) continue;
+                        if (e.area_a == area && e.room_a == prev_rooms[i] &&
+                            e.area_b == area && e.room_b == room) {
+                            s.spawn_x = e.entry_bx;
+                            s.spawn_y = e.entry_by;
+                            placed = true;
+                            break;
+                        }
+                        if (e.area_b == area && e.room_b == prev_rooms[i] &&
+                            e.area_a == area && e.room_a == room) {
+                            s.spawn_x = e.entry_ax;
+                            s.spawn_y = e.entry_ay;
+                            placed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!placed && s.hunt_area != area) {
+                uint16_t ex = r16(kSamusX), ey = r16(kSamusY);
+                uint8_t pdir = 0;
+                if (find_elevator_pad(&ex, &ey, &pdir)) {
+                    s.spawn_x = ex;
+                    s.spawn_y = ey;
+                    placed = true;
+                }
+            }
+            if (!placed) {
+                const int hx = s.hunt_x * 15 * 64, hy = s.hunt_y * 10 * 64;
+                int best_d = 1 << 30;
+                for (const auto& e : mf_sax_rooms::kDoors) {
+                    if (e.tax0 == 255) continue;
+                    uint16_t ex = 0, ey = 0;
+                    if (e.area_a == area && e.room_a == room) {
+                        ex = e.entry_ax;
+                        ey = e.entry_ay;
+                    } else if (e.area_b == area && e.room_b == room) {
+                        ex = e.entry_bx;
+                        ey = e.entry_by;
+                    } else {
+                        continue;
+                    }
+                    const int d = std::abs(static_cast<int>(ex) - hx) +
+                                  std::abs(static_cast<int>(ey) - hy);
+                    if (d < best_d) {
+                        best_d = d;
+                        s.spawn_x = ex;
+                        s.spawn_y = ey;
+                        placed = true;
+                    }
+                }
+            }
+        }
+        if (!placed && !pick_spawn(s)) plan = kNoSpawn;
+    }
     bool kill = false;
     if (plan != kNoSpawn && (!make_room_for_sax(&kill) || !spawn_sprite())) {
         if (g_debug) std::fprintf(stderr, "[sax] no room for it here\n");
@@ -1709,9 +1988,35 @@ int on_sax_ai(uint32_t, int, ArmCpuState* cpu) {
         if (s.follow_wait > 1) --s.follow_wait;
         w8(gCurrentSprite + kWork1, 2);
         const int room_h_sub = std::max<int>(10, r16(gClipHeight)) * 64;
-        const int start_y = (s.elev_dir == 1)
-            ? std::min<int>(room_h_sub - 64, int(s.spawn_y) + 4 * 64)
-            : std::max<int>(2 * 64, int(s.spawn_y) - 4 * 64);
+        // Wait inside the open shaft space on the pad's side of the
+        // floor (below it when arriving up, above it when arriving
+        // down), never inside solid geometry.
+        int start_y;
+        {
+            ClipMap m;
+            if (load_clip_map(m)) {
+                const int col = std::clamp<int>(s.spawn_x / 64, 0, m.w - 1);
+                int row = std::clamp<int>(static_cast<int>(s.spawn_y) / 64, 0, m.h - 1);
+                int steps = 0;
+                if (s.elev_dir == 1) {
+                    while (steps < 4 && row + 1 < m.h && !m.solid(col, row + 1)) {
+                        ++row;
+                        ++steps;
+                    }
+                    start_y = std::min<int>(room_h_sub - 64, row * 64);
+                } else {
+                    while (steps < 4 && row - 1 >= 0 && !m.solid(col, row - 1)) {
+                        --row;
+                        ++steps;
+                    }
+                    start_y = std::max<int>(2 * 64, row * 64);
+                }
+            } else {
+                start_y = (s.elev_dir == 1)
+                    ? std::min<int>(room_h_sub - 64, int(s.spawn_y) + 4 * 64)
+                    : std::max<int>(2 * 64, int(s.spawn_y) - 4 * 64);
+            }
+        }
         w16(gCurrentSprite + kX, s.spawn_x);
         w16(gCurrentSprite + kY, static_cast<uint16_t>(start_y));
         if (s.follow_wait <= 1 && !samus_riding) {
@@ -1759,10 +2064,45 @@ int on_sax_ai(uint32_t, int, ArmCpuState* cpu) {
             w16(gCurrentSprite + kY, static_cast<uint16_t>(cur_y));
             w8(gCurrentSprite + kPose, kPoseWaitingInDoor);
             pose = kPoseWaitingInDoor;
+            // Hold the body pose still: the skin layer draws the
+            // front-facing ride art over this pose's OAM anchor, and a
+            // turning cycle would shift that anchor frame to frame.
+            w8(gSaXData + 0x02, 0);  // turning flag, without the key toggle
+            w8(gSaXData + 0x01, kSaXPoseStanding);
+            w8(gSaXData + 0x12, 0);  // animationDurationCounter
+            w8(gSaXData + 0x13, 0);  // currentAnimationFrame
             s.waiting = 1;
         }
+    } else if (s.spawn == kEnterDoor && pose == kPoseWaitingInDoorChase) {
+        // Just stepped through the door into Samus's room on its own
+        // (dynamic entry): come in now instead of holding in the doorway.
+        w16(gCurrentSprite + kX, s.entry_x);
+        w16(gCurrentSprite + kY, s.entry_y);
+        const bool face_r = r16(kSamusX) >= s.entry_x;
+        status &= static_cast<uint16_t>(~kStatusHidden);
+        status |= kStatusDetected;
+        if (face_r) status |= kStatusFacingRight;
+        else status &= static_cast<uint16_t>(~kStatusFacingRight);
+        w16(gCurrentSprite + kStatus, status);
+        w16(gSaXData + 0x08, face_r ? kKeyRight : kKeyLeft);
+        w8(gCurrentSprite + kSamusCollision, kSscHurtsSamus);
+        w8(gCurrentSprite + kPose, kPoseFallingInit);
+        pose = kPoseFallingInit;
+        s.spawn = kNoSpawn;
+        s.entry_fix = 0;
+        s.waiting = 0;
     } else if (pose == kPoseWaitingInDoorChase) {
         // Hold it in the doorway until it has "caught up".
+        if (s.entry_fix) {
+            // Park at the door entry point snapshot at room load, not
+            // wherever it was in the previous room (the pad after an
+            // elevator ride, which can be inside this room's geometry).
+            int dx = 0;
+            if (s.spawn == kFollow)
+                dx = (s.spawn_x < s.entry_x) ? -(64 + 8) : (64 + 8);
+            w16(gCurrentSprite + kX, static_cast<uint16_t>(s.spawn_x + dx));
+            w16(gCurrentSprite + kY, s.spawn_y);
+        }
         if (s.follow_wait > 1) {
             --s.follow_wait;
             w8(gCurrentSprite + kWork1, 2);
@@ -1777,11 +2117,13 @@ int on_sax_ai(uint32_t, int, ArmCpuState* cpu) {
             w8(gCurrentSprite + kPose, kPoseFallingInit);
             pose = kPoseFallingInit;
             s.spawn = kNoSpawn;
+            s.entry_fix = 0;
         } else {
             s.follow_wait = 0;
             w8(gCurrentSprite + kWork1, 1);
             s.waiting = 1;
             s.spawn = kNoSpawn;
+            s.entry_fix = 0;
         }
     } else if (pose == kPoseOpeningDoorChase) {
         s.follow_wait = r8(gCurrentSprite + kWork1);
@@ -2136,6 +2478,28 @@ int on_sax_ai(uint32_t, int, ArmCpuState* cpu) {
     return 0;
 }
 
+// Replaces ElevatorPad for our roaming SA-X, minimally: stock init runs
+// stock (pose 0 returns 0 below); afterwards the pad sprite is hidden
+// while Samus rides (stock) and while our SA-X rides the elevator into
+// the room, because the skin layer composites the pad into the SA-X's
+// front-facing ride art (mf_skin.cpp) and a second pad sitting at the
+// destination would show through the glide.
+int on_elevator_pad(uint32_t, int, ArmCpuState* cpu) {
+    if (!g_enabled || !cpu) return 0;
+    if (r8(gCurrentSprite + kPose) == 0) return 0;  // stock init
+    w8(gCurrentSprite + kIgnoreSamusTimer, 1);
+    State s{};
+    const bool ride = load(s) && s.spawn == kElevatorRide;
+    uint16_t status = r16(gCurrentSprite + kStatus);
+    if (ride || r8(kSamusPose) == kSamusPoseUsingElevator)
+        status |= kStatusNotDrawn;
+    else
+        status &= static_cast<uint16_t>(~kStatusNotDrawn);
+    w16(gCurrentSprite + kStatus, status);
+    cpu->R[15] = cpu->R[14] & ~1u;
+    return 1;
+}
+
 int answer_event(ArmCpuState* cpu, bool power_bombs_downloaded) {
     if (!g_enabled || !cpu) return 0;
     const uint32_t lr = cpu->R[14] & ~1u;
@@ -2144,7 +2508,7 @@ int answer_event(ArmCpuState* cpu, bool power_bombs_downloaded) {
     State s{};
     if (!load(s)) return 0;
     const bool follow = s.spawn == kFollow || s.spawn == kFollowOpen ||
-                        s.spawn == kFollowElevator;
+                        s.spawn == kFollowElevator || s.spawn == kEnterDoor;
     cpu->R[0] = (power_bombs_downloaded ? !follow : follow) ? 1u : 0u;
     cpu->R[15] = lr;
     return 1;
@@ -2408,11 +2772,201 @@ void init_fight(const std::uint8_t* rom_bytes, std::size_t size) {
                  g_core_ok ? "" : "; no core-X graphics, it just disappears");
 }
 
+// --- The SA-X on the pause screen map ---------------------------------------------
+// The file select screen's front-facing Samus helmet marks where the SA-X is.
+// It is added after PauseScreenProcessOam has written the pause screen's OAM,
+// using OBJ tiles and a palette row the pause screen leaves empty. The pause
+// screen loads its own graphics over the game's, and the game reloads its own
+// when it unpauses.
+constexpr uint32_t kPauseOamEnd = 0x08078A4A;  // PauseScreenProcessOam: add sp (slot stored)
+constexpr uint32_t kPauseScreenProcessOam = 0x080783F0;
+constexpr uint32_t kFileSelectObjGfx = 0x0873DC20;  // LZ77, 0x4000 bytes from OBJ tile 0
+constexpr uint32_t kFileSelectHelmetPal = 0x0873C544;  // its OBJ palette row 8
+constexpr uint32_t kHelmetFront = 0xDE;  // 16x16, 2D mapping: +1, +32, +33
+constexpr int kMapIconSize = 7;           // a little smaller than a map room block (8x8)
+constexpr uint16_t kMapIconTile = 0x080;  // row 4, column 0: empty on the pause screen
+constexpr uint32_t kMapIconPalRow = 15;   // unused on the pause screen
+constexpr uint32_t gMainGameMode = 0x03000BDE;
+constexpr uint32_t gPauseScreenFlag = 0x03000B84, gPausePhase = 0x03000B85;
+constexpr uint32_t gPauseScreen = 0x03001484;  // +0 screen type, +0x28 sub state, +0x212 area
+constexpr uint16_t kMainModePause = 3;
+
+bool g_map_icon = false;
+uint8_t g_map_icon_tile[32];  // the helmet shrunk into one 8x8 tile (4bpp)
+uint8_t g_helmet_pal[32];
+
+// The GBA BIOS's LZ77 format (type 0x10). Fails on anything malformed.
+bool lz77_decompress(const uint8_t* src, std::size_t avail, std::vector<uint8_t>& out) {
+    if (avail < 4 || src[0] != 0x10) return false;
+    const std::size_t size = src[1] | src[2] << 8 | static_cast<std::size_t>(src[3]) << 16;
+    out.clear();
+    out.reserve(size);
+    std::size_t i = 4;
+    while (out.size() < size) {
+        if (i >= avail) return false;
+        const uint8_t flags = src[i++];
+        for (int bit = 7; bit >= 0 && out.size() < size; --bit) {
+            if (!(flags >> bit & 1)) {
+                if (i >= avail) return false;
+                out.push_back(src[i++]);
+                continue;
+            }
+            if (i + 1 >= avail) return false;
+            const std::size_t count = (src[i] >> 4) + 3u;
+            const std::size_t distance = ((src[i] & 0xFu) << 8 | src[i + 1]) + 1u;
+            i += 2;
+            if (distance > out.size()) return false;
+            for (std::size_t k = 0; k < count && out.size() < size; ++k)
+                out.push_back(out[out.size() - distance]);
+        }
+    }
+    return true;
+}
+
+// Shrinks the helmet's drawn area to kMapIconSize pixels square (aspect kept,
+// centred) into the top-left of one 8x8 tile. Each pixel takes the colour
+// most of its source pixels have, or stays clear when most are clear.
+void shrink_icon(const uint8_t (&px)[16][16], uint8_t (&tile)[32]) {
+    int x0 = 16, y0 = 16, x1 = 0, y1 = 0;
+    for (int y = 0; y < 16; ++y)
+        for (int x = 0; x < 16; ++x)
+            if (px[y][x]) {
+                x0 = std::min(x0, x); x1 = std::max(x1, x + 1);
+                y0 = std::min(y0, y); y1 = std::max(y1, y + 1);
+            }
+    std::memset(tile, 0, 32);
+    if (x1 <= x0) return;
+    constexpr int n = kMapIconSize;
+    const double w = x1 - x0, h = y1 - y0, scale = std::max(w, h) / n;
+    const double ox = (n - w / scale) / 2, oy = (n - h / scale) / 2;
+    int count[n][n][16] = {};
+    int first[n][n][16];  // scan order, to break ties
+    int seen = 0;
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            const int tx = static_cast<int>((x - x0 + 0.5) / scale + ox);
+            const int ty = static_cast<int>((y - y0 + 0.5) / scale + oy);
+            if (tx < 0 || ty < 0 || tx >= n || ty >= n) continue;
+            const int c = px[y][x];
+            if (count[ty][tx][c]++ == 0) first[ty][tx][c] = seen;
+            ++seen;
+        }
+    }
+    for (int ty = 0; ty < n; ++ty) {
+        for (int tx = 0; tx < n; ++tx) {
+            int total = 0, best = 0;
+            for (int c = 0; c < 16; ++c) total += count[ty][tx][c];
+            if (!total || count[ty][tx][0] * 2 > total) continue;
+            for (int c = 1; c < 16; ++c) {
+                if (!count[ty][tx][c]) continue;
+                if (!best || count[ty][tx][c] > count[ty][tx][best] ||
+                    (count[ty][tx][c] == count[ty][tx][best] && first[ty][tx][c] < first[ty][tx][best]))
+                    best = c;
+            }
+            tile[ty * 4 + tx / 2] |= static_cast<uint8_t>((tx & 1) ? best << 4 : best);
+        }
+    }
+}
+
+bool load_map_icon(const std::uint8_t* rom_bytes, std::size_t size) {
+    // Function-entry check only: the exact epilogue instruction at the
+    // hook point varies across patched ROMs (randomizers), and failing
+    // on it silently left the stock blue helmet as the only marker.
+    if (!is_thumb_push(rom_bytes, size, kPauseScreenProcessOam))
+        return false;
+    const std::size_t gfx = kFileSelectObjGfx - 0x08000000u;
+    const std::size_t pal = kFileSelectHelmetPal - 0x08000000u;
+    if (gfx >= size || pal + sizeof(g_helmet_pal) > size) return false;
+    std::vector<uint8_t> tiles;
+    if (!lz77_decompress(rom_bytes + gfx, size - gfx, tiles) || tiles.size() != 0x4000) return false;
+    // Unpack the 16x16 helmet (2D mapping: tiles +0, +1, +32, +33).
+    uint8_t px[16][16];
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            const uint32_t tile = kHelmetFront + (y / 8) * 32 + x / 8;
+            const uint8_t b = tiles[tile * 32 + (y % 8) * 4 + (x % 8) / 2];
+            px[y][x] = (x & 1) ? b >> 4 : b & 0xF;
+        }
+    }
+    shrink_icon(px, g_map_icon_tile);
+    std::memcpy(g_helmet_pal, rom_bytes + pal, sizeof(g_helmet_pal));
+    // Proper red (not orange): the file-select row's dome shading is
+    // blue. Shift blue-dominant entries to saturated red at the same
+    // value (brightness), so the shading survives in red (mirrors the
+    // replay viewer's helmet).
+    for (int i = 1; i < 16; ++i) {
+        const uint16_t c = static_cast<uint16_t>(g_helmet_pal[i * 2] |
+                                                 (g_helmet_pal[i * 2 + 1] << 8));
+        const int r = (c >> 10) & 31, g = (c >> 5) & 31, b = c & 31;  // BGR555
+        if (!(b > r && b > g)) continue;
+        const int v = b;
+        const int nr = v, ng = (v * 3 + 8) / 16, nb = (v + 15) / 16;
+        const uint16_t out = static_cast<uint16_t>((nr << 10) | (ng << 5) | nb);
+        g_helmet_pal[i * 2] = static_cast<uint8_t>(out);
+        g_helmet_pal[i * 2 + 1] = static_cast<uint8_t>(out >> 8);
+    }
+    return true;
+}
+
+// The map screen tile the SA-X is on in `area`, when it is somewhere on the
+// map: in Samus's room, lingering in its own, or walking the sector. Not
+// while it rests between hunts, before the story meets it, after it retired,
+// or once it is beaten.
+bool map_location(uint8_t area, int* x, int* y) {
+    State s{};
+    if (!load(s) || dormant(s) || s.fight >= kFightDying) return false;
+    if (!s.hunting || s.hunt_area != area || s.hunt_x >= kMapDim || s.hunt_y >= kMapDim) return false;
+    if (!s.present && s.mode == kNone && s.timer) return false;  // resting off the map
+    *x = s.hunt_x;
+    *y = s.hunt_y;
+    return true;
+}
+
+int signed9(uint16_t v) { v &= 0x1FF; return v >= 0x100 ? v - 0x200 : v; }
+
+int on_pause_oam_end(uint32_t, int, ArmCpuState*) {
+    if (!g_enabled || !g_map_icon) return 0;
+    // The normal map tab, past its fade-in (as the co-op teammate marker).
+    if (r16(gMainGameMode) != kMainModePause || r8(gPauseScreenFlag) != 2 ||
+        r8(gPausePhase) != 2 || r8(gPauseScreen) != 0 || r8(gPauseScreen + 0x28) != 0)
+        return 0;
+    int tx, ty;
+    if (!map_location(r8(gPauseScreen + 0x212), &tx, &ty)) return 0;
+    gba::GbaBus* bus = gbarecomp::active_bus();
+    const uint8_t slot = r8(gNextOamSlot);
+    if (!bus || slot >= 128) return 0;
+    // The map is BG3; its scroll moves the map under fixed OAM positions.
+    const int cx = tx * 8 + 4 - signed9(bus->read16(0x0400001Cu));
+    const int cy = ty * 8 + 4 - signed9(bus->read16(0x0400001Eu));
+    if (cx < -8 || cx >= 248 || cy < -8 || cy >= 168) return 0;
+    if (uint8_t* vram = ptr(0x06010000u + kMapIconTile * 32u, 32))
+        std::memcpy(vram, g_map_icon_tile, 32);
+    if (uint8_t* p = ptr(0x05000200u + kMapIconPalRow * 32u, 32)) std::memcpy(p, g_helmet_pal, 32);
+    // Inside the room block: its 8x8 cell starts at (cx - 4, cy - 4).
+    const int x = cx - 4, y = cy - 4;
+    const uint32_t entry = gOamData + slot * 8u;
+    w16(entry, static_cast<uint16_t>(y & 0xFF));  // square, 4bpp
+    w16(entry + 2, static_cast<uint16_t>(x & 0x1FF));  // 8x8
+    // Priority 1: over the map, under the frame. Later in OAM than the
+    // blinking square, so Samus's marker stays on top.
+    w16(entry + 4, static_cast<uint16_t>(kMapIconTile | 1u << 10 | kMapIconPalRow << 12));
+    w8(gNextOamSlot, static_cast<uint8_t>(slot + 1));
+    return 0;
+}
+
 }  // namespace
 
+bool mf_sax_elevator_riding() {
+    if (!g_enabled) return false;
+    State s{};
+    return load(s) && s.spawn == kElevatorRide;
+}
+
 void mf_sax_init(const std::uint8_t* rom_bytes, std::size_t size, bool roaming,
-                 int frequency, bool monitor, bool story_gate) {
+                 int frequency, bool monitor, bool story_gate, bool map_icon) {
     g_enabled = false;
+    g_map_icon = false;
+    gba_mod_set_function_hook_enabled("mf-sax-map-icon", 0);
     g_story_gate = story_gate;
     g_roaming = roaming;
     g_pace = &kPaces[std::clamp(frequency, 0, 3)];
@@ -2429,7 +2983,7 @@ void mf_sax_init(const std::uint8_t* rom_bytes, std::size_t size, bool roaming,
                                 kSaXArcDelayBeforeShootingBeamInit,
                                 kSaXArcShootingBeamInit,
                                 kEventPowerBombsDownloaded, kEventEngagedSaXArc,
-                                kFadeToTrack};
+                                kFadeToTrack, kElevatorPad};
     for (uint32_t addr : entries) {
         if (!rom_bytes || !is_thumb_push(rom_bytes, size, addr)) {
             std::fprintf(stderr, "roaming SA-X: ROM layout not recognized (0x%08X); disabled\n",
@@ -2449,16 +3003,23 @@ void mf_sax_init(const std::uint8_t* rom_bytes, std::size_t size, bool roaming,
     gba_mod_register_function_entry_plugin("mf-sax-event-pb", kEventPowerBombsDownloaded, 1, &on_event_power_bombs);
     gba_mod_register_function_entry_plugin("mf-sax-event-arc", kEventEngagedSaXArc, 1, &on_event_engaged_arc);
     gba_mod_register_function_entry_plugin("mf-sax-return", kReturnTrap, 1, &on_return_trap);
+    gba_mod_register_function_entry_plugin("mf-sax-elev-pad", kElevatorPad, 1, &on_elevator_pad);
     for (const char* id : {"mf-sax-room-load", "mf-sax-frame", "mf-sax-vision",
                            "mf-sax-chase-check", "mf-sax-run-col", "mf-sax-ai",
                            "mf-sax-frozen-aim", "mf-sax-frozen-shoot", "mf-sax-event-pb",
-                           "mf-sax-event-arc", "mf-sax-return"})
+                           "mf-sax-event-arc", "mf-sax-return", "mf-sax-elev-pad"})
         gba_mod_set_function_hook_enabled(id, 1);
     init_fight(rom_bytes, size);
     mf_radar_set_source(kMfRadarSaX, monitor ? &danger : nullptr);
+    if (map_icon && load_map_icon(rom_bytes, size)) {
+        gba_mod_register_function_entry_plugin("mf-sax-map-icon", kPauseOamEnd, 1, &on_pause_oam_end);
+        gba_mod_set_function_hook_enabled("mf-sax-map-icon", 1);
+        g_map_icon = true;
+    }
     g_enabled = true;
     static const char* const kNames[4] = {"rare", "normal", "frequent", "relentless"};
-    std::fprintf(stderr, "roaming SA-X: enabled (%s, heart monitor %s%s)\n",
+    std::fprintf(stderr, "roaming SA-X: enabled (%s, heart monitor %s, map icon %s%s)\n",
                  kNames[std::clamp(frequency, 0, 3)], monitor ? "on" : "off",
+                 g_map_icon ? "on" : map_icon ? "unavailable" : "off",
                  story_gate ? ", after the elevator cutscene" : "");
 }

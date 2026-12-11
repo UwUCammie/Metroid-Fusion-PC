@@ -61,6 +61,7 @@ constexpr std::uint32_t kCurrentParticle   = 0x030008B8u;
 constexpr std::uint32_t kCurrentParticleOamPtr = 0x03000954u;
 constexpr std::uint32_t kCurrentProjectile = 0x03000B60u;
 constexpr std::uint32_t kNextOamSlot       = 0x030011EEu;
+constexpr std::uint32_t kOamData           = 0x03000DE8u;  // gOamData, 128 x 8 bytes
 constexpr std::uint32_t kBg1XPosition      = 0x03001228u;
 constexpr std::uint32_t kBg1YPosition      = 0x0300122Au;
 constexpr std::uint32_t kSamusData         = 0x03001244u;
@@ -146,13 +147,25 @@ inline bool guest_read32(const gba::GbaBus* b, std::uint32_t addr, std::uint32_t
 // Lets the PPU unwrap 8-bit OAM Y and 9-bit OAM X cleanly around the sprite's
 // true world anchor so tall/off-screen sprites never wrap onto the opposite
 // edge of a 1.25x zoomed (200px tall) or widescreen viewport.
+//
+// Anchors belong to OAM slots, and slots shift whenever the set of things
+// drawn changes (projectiles are drawn before enemies, so every shot moves
+// the enemies up by its part count). The OAM the screen shows can be a frame
+// behind the latch, so each latched anchor also keeps the raw Y/X its slot
+// held in gOamData, and the PPU only takes an anchor whose entry matches:
+// otherwise an enemy part above the view could be unwrapped around another
+// sprite's anchor into the bottom margin. Two generations are kept, newest
+// first, for that one-frame lag.
 struct OamAnchor {
     std::int16_t sx = 0;
     std::int16_t sy = 0;
     bool valid = false;
+    std::uint8_t raw_y = 0;   // attr0 & 0xFF in gOamData when latched
+    std::uint16_t raw_x = 0;  // attr1 & 0x1FF
 };
 OamAnchor g_work_anchors[128]{};
-OamAnchor g_latched_anchors[128]{};
+OamAnchor g_latched_anchors[2][128]{};
+int g_latched_newest = 0;
 
 void stamp_anchors(const gba::GbaBus* b, int sx, int sy, std::uint32_t frame_ptr) {
     std::uint16_t part_count = 0;
@@ -171,7 +184,13 @@ int on_reset_free_oam(std::uint32_t, int, ArmCpuState*) {
     if (!b) return 0;
     const int used = std::min<int>(r8(iwram_at(b, kNextOamSlot)), 128);
     for (int i = used; i < 128; ++i) g_work_anchors[i].valid = false;
-    std::memcpy(g_latched_anchors, g_work_anchors, sizeof(g_latched_anchors));
+    const std::uint8_t* oam = iwram_at(b, kOamData);
+    for (int i = 0; i < used; ++i) {
+        g_work_anchors[i].raw_y = static_cast<std::uint8_t>(r16(oam + i * 8) & 0xFFu);
+        g_work_anchors[i].raw_x = static_cast<std::uint16_t>(r16(oam + i * 8 + 2) & 0x1FFu);
+    }
+    g_latched_newest ^= 1;
+    std::memcpy(g_latched_anchors[g_latched_newest], g_work_anchors, sizeof(g_work_anchors));
     std::memset(g_work_anchors, 0, sizeof(g_work_anchors));
     return 0;
 }
@@ -226,8 +245,13 @@ int on_particle_draw(std::uint32_t, int, ArmCpuState*) {
 
 int world_obj_xy_provider(int oam_index, int raw_x, int raw_y, int* out_x, int* out_y) {
     if (oam_index < 0 || oam_index >= 128 || !out_x || !out_y) return 0;
-    const OamAnchor& a = g_latched_anchors[oam_index];
-    if (!a.valid) return 0;
+    const OamAnchor* match = nullptr;
+    for (int age = 0; age < 2 && !match; ++age) {
+        const OamAnchor& c = g_latched_anchors[g_latched_newest ^ age][oam_index];
+        if (c.valid && c.raw_y == (raw_y & 0xFF) && c.raw_x == (raw_x & 0x1FF)) match = &c;
+    }
+    if (!match) return 0;
+    const OamAnchor& a = *match;
     // Unwrap 9-bit X and 8-bit Y to the exact signed coordinate nearest anchor.
     int dx9 = (raw_x - (static_cast<int>(a.sx) & 0x1FF)) & 0x1FF;
     if (dx9 >= 256) dx9 -= 512;

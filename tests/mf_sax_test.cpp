@@ -89,6 +89,26 @@ void test_sector_bfs_detour_and_intercept() {
     CHECK(mf_sax_ai::choose_sector_step(10, 11, 10, 12, 10, 10, 1, 0, t_room,
                                         100, 0, is_t, &nx, &ny));
     CHECK(nx == 11 && ny == 11);
+
+    // Door-graph restriction: a step crossing a blocked boundary is
+    // refused even though the minimap tile exists on the other side.
+    {
+        bool lmap[32][32] = {};
+        for (int x = 0; x <= 4; ++x) lmap[3][x] = true;
+        auto is_l = [&](int x, int y) {
+            return x >= 0 && x < 32 && y >= 0 && y < 32 && lmap[y][x];
+        };
+        const mf_sax_ai::MapRect l_room{4, 3, 1, 1};
+        auto no_cross = [](int x1, int y1, int x2, int y2) {
+            return !(x1 == 1 && y1 == 3 && x2 == 2 && y2 == 3);
+        };
+        CHECK(mf_sax_ai::choose_sector_step_ex(1, 3, 0, 3, 4, 3, 0, 0, l_room,
+                                               100, 0, is_l, no_cross, &nx, &ny));
+        CHECK(nx == 0 && ny == 3);  // only retreat remains
+        CHECK(mf_sax_ai::choose_sector_step(1, 3, 0, 3, 4, 3, 0, 0, l_room,
+                                            100, 0, is_l, &nx, &ny));
+        CHECK(nx == 2 && ny == 3);
+    }
 }
 
 void test_2d_vision_and_aiming() {
@@ -260,7 +280,7 @@ void test_roaming_isolation_and_super_missile_combo() {
                           kSaXArcDelayBeforeShootingBeamInit,
                           kSaXArcShootingBeamInit,
                           kEventPowerBombsDownloaded, kEventEngagedSaXArc,
-                          kFadeToTrack}) {
+                          kFadeToTrack, kElevatorPad}) {
         mark_thumb_push(addr);
     }
 
@@ -287,6 +307,7 @@ void test_roaming_isolation_and_super_missile_combo() {
     CHECK(gba_mod_function_hook_enabled("mf-sax-run-col"));
     CHECK(gba_mod_function_hook_enabled("mf-sax-frozen-aim"));
     CHECK(gba_mod_function_hook_enabled("mf-sax-frozen-shoot"));
+    CHECK(gba_mod_function_hook_enabled("mf-sax-elev-pad"));
 
     ArmCpuState cpu{};
     cpu.R[14] = 0x08019A01u;
@@ -987,6 +1008,33 @@ int main() {
     test_no_swivel_bit_constants_and_pursuit_loop();
     test_doorway_tilemap_and_slope_emergence();
     test_overhang_jump_clears_platform();
+    // Pause-map helmet palette: with a real ROM the icon loads and its
+    // blue dome shading is shifted to saturated red (visor stays green).
+    if (const char* rom_path = std::getenv("MF_TEST_ROM"); rom_path && rom_path[0]) {
+        std::FILE* f = std::fopen(rom_path, "rb");
+        CHECK(f != nullptr);
+        std::vector<uint8_t> rom_bytes;
+        uint8_t buf[65536];
+        size_t got = 0;
+        while ((got = std::fread(buf, 1, sizeof(buf), f)) > 0)
+            rom_bytes.insert(rom_bytes.end(), buf, buf + got);
+        std::fclose(f);
+        CHECK(load_map_icon(rom_bytes.data(), rom_bytes.size()));
+        auto entry = [](int i) {
+            return static_cast<uint16_t>(g_helmet_pal[i * 2] |
+                                         (g_helmet_pal[i * 2 + 1] << 8));
+        };
+        auto red_dom = [](uint16_t c) {
+            const int r = (c >> 10) & 31, g = (c >> 5) & 31, b = c & 31;
+            return r > g && r > b && r >= 14;
+        };
+        CHECK(red_dom(entry(9)));   // bright dome red
+        CHECK(red_dom(entry(10)));  // dark dome red
+        const uint16_t visor = entry(11);
+        CHECK(((visor >> 5) & 31) > ((visor >> 10) & 31) &&
+              ((visor >> 5) & 31) > (visor & 31));  // visor stays green
+        std::puts("mf_sax_tests: helmet palette red OK");
+    }
     std::puts("mf_sax_tests PASS");
     return 0;
 }

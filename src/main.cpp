@@ -1,5 +1,6 @@
 #include "runtime.h"
 #include "mf_hooks.h"
+#include "mf_skin.h"
 #include "mf_skin_pack.h"
 #include "mf_text_no_freeze.h"
 #include "mf_quit.h"
@@ -13,8 +14,11 @@
 #include "mf_lighting.h"
 #include "mf_hd_pack.h"
 #include "mf_zoom.h"
+#include "mf_replay.h"
 #include "recomp_runtime_ui.h"
 #include "mf_tracker.h"
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -30,6 +34,13 @@ int mf_dev_tcp_command(const char*, void (*)(void*, const char*, std::size_t), v
 #endif
 void game_write_launcher_setting(const char*, const char*, const char*);
 int main(int argc, char** argv) {
+    // Spawned local co-op peer: capture our own output to the log file
+    // the host pointed us at (the host cannot redirect a GUI child's
+    // std handles reliably).
+    if (const char* coop_log = std::getenv("MF_LOCAL_COOP_PEER_LOG")) {
+        std::freopen(coop_log, "w", stdout);
+        std::freopen(coop_log, "a", stderr);
+    }
     std::error_code skin_path_error;
     const auto executable = std::filesystem::absolute(argv[0], skin_path_error);
     if (!skin_path_error) {
@@ -107,11 +118,18 @@ int main(int argc, char** argv) {
         // function-entry hooks (zero ROM bytes modified).
         mf_zoom_install_hooks(rom, size);
     };
-    options.quit_requested = mf_quit_requested;
+    options.quit_requested = [](const std::uint8_t* iwram, std::uint64_t epoch) {
+        if (!mf_quit_requested(iwram, epoch)) return false;
+        mf_replay_export_now();  // leave a replay up to this point behind
+        return true;
+    };
     // Item tracker: its own window, toggled from the launcher option or the
     // in-game menu (Display > Item tracker window).
     options.aux_window_event = mf_tracker_window_event;
-    options.aux_window_tick = mf_tracker_tick;
+    options.aux_window_tick = [] {
+        mf_tracker_tick();
+        mf_replay_tick();
+    };
     // Lighting (Graphics > Lighting): drawn over the picture by the host.
     mf_lighting_init((executable.parent_path() / "config.ini").string().c_str());
     options.host_overlay = mf_lighting_overlay;
@@ -128,6 +146,7 @@ int main(int argc, char** argv) {
             menu_items.insert(menu_items.end(), first, first + n);
         };
         add(mf_audio_levels_menu_items(&n));
+        add(mf_replay_menu_items(&n));
         add(mf_tracker_menu_items(&n));
         add(mf_extras_menu_items(&n));
         add(mf_difficulty_menu_items(&n));
@@ -138,21 +157,28 @@ int main(int argc, char** argv) {
         options.ui_extra_item_count = menu_items.size();
     }
     options.ui_get = [](const char* key, int* value) {
-        return mf_audio_levels_ui_get(key, value) || mf_tracker_ui_get(key, value) ||
+        return mf_audio_levels_ui_get(key, value) || mf_replay_ui_get(key, value) ||
+               mf_tracker_ui_get(key, value) ||
                        mf_extras_ui_get(key, value) || mf_difficulty_ui_get(key, value) ||
                        mf_language_ui_get(key, value) || mf_lighting_ui_get(key, value) ||
                        mf_zoom_ui_get(key, value)
                    ? 1 : 0;
     };
     options.ui_set = [](const char* key, int value) {
-        return mf_audio_levels_ui_set(key, value) || mf_tracker_ui_set(key, value) ||
+        return mf_audio_levels_ui_set(key, value) || mf_replay_ui_set(key, value) ||
+               mf_tracker_ui_set(key, value) ||
                        mf_extras_ui_set(key, value) || mf_difficulty_ui_set(key, value) ||
                        mf_language_ui_set(key, value) || mf_lighting_ui_set(key, value) ||
                        mf_zoom_ui_set(key, value)
                    ? 1 : 0;
     };
+    options.ui_get_text = [](const char* key, char* buf, std::size_t len) {
+        return mf_audio_levels_ui_get_text(key, buf, len);
+    };
+    options.ui_action = [](const char* key) { return mf_replay_ui_action(key); };
     options.ui_enabled = [](const char* key) {
-        return mf_audio_levels_ui_enabled(key) && mf_tracker_ui_enabled(key) &&
+        return mf_audio_levels_ui_enabled(key) && mf_replay_ui_enabled(key) &&
+               mf_tracker_ui_enabled(key) &&
                        mf_extras_ui_enabled(key) && mf_difficulty_ui_enabled(key) &&
                        mf_language_ui_enabled(key) && mf_lighting_ui_enabled(key)
                    ? 1 : 0;
@@ -192,6 +218,8 @@ int main(int argc, char** argv) {
         if (!error) {
             mf_load_local_skin(exe.parent_path() / "samus.mfs");
             mf_load_local_sax_skin(exe.parent_path() / "sax.mfs");
+            mf_skin_set_sax_cartridge_look(mf_extras_cheat_read(
+                (exe.parent_path() / "config.ini").string().c_str(), "sax_cartridge_look"));
         }
     }
     // HD tile pack / tile dump (config.ini hd_pack, hd_dump).

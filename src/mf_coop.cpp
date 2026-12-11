@@ -15,6 +15,8 @@
 #include "multiplayer_launch.h"
 #include "multiplayer_session.h"
 
+namespace gbarecomp_seam { bool mf_local_coop_active(); }
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -95,6 +97,7 @@ constexpr Byte omega_hangar_room = 63;
 // Active multiplayer session options (agreed via lobby/handshake).
 std::uint32_t g_coop_options = 0;
 unsigned g_coop_local_seat = 0;
+bool g_local_coop_active = false;  // two-window loopback session (per-player devices sampled by the runner)
 bool g_pickup_alerts_enabled = true;
 
 // Host-only pickup alert queue (presentation only; never enters guest state).
@@ -1844,7 +1847,12 @@ void compose_coop(GbaMultiplayerSession& session, unsigned seat, Byte* pixels, s
         const auto arm=read32(graphics+0x28);
         const auto placement=read16(graphics+0x26);
         MfSamusTiles samus_sheet;
-        const auto& skin = mf_peer_skin(remote_seat);
+        const auto& peer_skin = mf_peer_skin(remote_seat);
+        // Loopback two-window co-op has no lobby skin exchange, but both
+        // windows share this machine's pack file: use it for the remote
+        // (hue-shifted below so the two Samuses stay distinguishable).
+        const bool fallback_pack = peer_skin.empty() && g_local_coop_active;
+        const auto& skin = fallback_pack ? mf_local_skin() : peer_skin;
         mf_samus_tiles(remote, samus_sheet, skin);
         const unsigned pal_bytes = std::min<unsigned>(read16(r + samus_palette_length_offset), 96u);
         const unsigned pal_colors = pal_bytes / 2u;
@@ -1854,7 +1862,22 @@ void compose_coop(GbaMultiplayerSession& session, unsigned seat, Byte* pixels, s
             mf_samus_palettes(remote, skin, samus_pal, custom_palette.data(), pal_colors / 16u);
             samus_pal = custom_palette.data();
         }
-        const int hue_shift = skin.empty() ? player_hue_shifts[remote_seat] : 0;
+        const int hue_shift = (skin.empty() || fallback_pack) ? player_hue_shifts[remote_seat] : 0;
+        if (fallback_pack && skin.scale() > 1 && hue_shift &&
+            samus_pal == custom_palette.data()) {
+            // The hires path draws from the palette directly (no per-draw
+            // hue parameter), so bake the shift in; the 1x path applies
+            // hue_shift inside draw_oam instead.
+            for (unsigned c = 1; c < pal_colors; ++c) {
+                const Word rgb = read16(custom_palette.data() + c * 2u);
+                const auto shifted = decode_player_color(rgb, hue_shift);
+                const Word out = static_cast<Word>(
+                    (shifted[0] * 31 / 255) | ((shifted[1] * 31 / 255) << 5) |
+                    ((shifted[2] * 31 / 255) << 10));
+                custom_palette[c * 2u] = Byte(out & 0xff);
+                custom_palette[c * 2u + 1u] = Byte(out >> 8);
+            }
+        }
         const unsigned default_prio = local.iwram_ptr()[samus_on_top_offset] ? 1u : 2u;
         if (skin.scale() > 1) {
             thread_local std::vector<Byte> peer_hires;
@@ -1938,6 +1961,7 @@ int coop_music_playback_active() {
 void coop_session_init(std::uint32_t game_options, unsigned local_seat) {
     g_coop_options = game_options;
     g_coop_local_seat = local_seat;
+    g_local_coop_active = gbarecomp_seam::mf_local_coop_active();
     g_pickup_alerts_enabled = mf_coop_pickup_alerts_enabled();
     reset_pickup_alerts();
     mf_music_reload();
