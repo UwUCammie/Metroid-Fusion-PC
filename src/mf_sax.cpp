@@ -37,6 +37,7 @@
 #include "mf_sax.h"
 
 #include "mf_difficulty.h"
+#include "mf_prologue.h"
 #include "mf_radar.h"
 #include "mf_sax_ai.h"
 #include "mf_sprite_rows.h"
@@ -598,8 +599,10 @@ constexpr uint8_t kEventSaXElevatorCutsceneEnds = 0x0D;  // EVENT_SA_X_ELEVATOR_
 bool g_story_gate = false;
 bool story_ready() { return g_debug || !g_story_gate || r8(gEventCounter) >= kEventSaXElevatorCutsceneEnds; }
 
-// Not hunting this file: before that cutscene, or after nine kills.
-bool dormant(State& s) { return !story_ready() || retired(s); }
+// Not hunting this file: before that cutscene, after nine kills, or during
+// the playable new-file prologue (the original Sector 1 opening before X
+// contact).
+bool dormant(State& s) { return !story_ready() || retired(s) || mf_prologue_active(); }
 
 void add_kill(State& s) {
     const int k = std::min(kills(s) + 1, 15);
