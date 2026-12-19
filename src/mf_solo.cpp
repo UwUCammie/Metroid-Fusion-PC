@@ -14,6 +14,7 @@
 #include "mf_qol.h"
 #include "mf_tracker.h"
 #include "mf_widescreen.h"
+#include "mf_prologue.h"
 
 #include "gba_bus.h"
 #include "mod_function_hooks.h"
@@ -211,6 +212,7 @@ void mf_solo_rom_init(const uint8_t* rom, std::size_t size, bool, bool, const ch
     g_runtime_before_solo_instruction =
         intro_supported && skip_intro ? mf_before_solo_instruction : nullptr;
     g_runtime_before_solo_instruction_pc = intro_compare;
+    mf_prologue_init(rom, size, intro_supported, skip_intro);
 }
 
 void mf_before_solo_instruction(uint32_t pc, int thumb) {

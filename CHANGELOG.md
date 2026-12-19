@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Playable Sector 1 prologue before the new-file intro.** Starting a new file now opens in the original, unmodified Sector 1 room 0 (its vanilla sprites, native X parasites and music; nothing injected), entered from its upper-left doorway. Play as Samus; the moment any X parasite touches her, she absorbs it with the usual flash and sound, the screen fades to black, and the stock new-file intro cutscene plays from the start, followed by the normal new-game save, BSL map briefing and Main Deck start. **Skip new-game intro** still works: press Start during the prologue (or during the intro) to skip straight to the briefing. The clock, explored-map bits and replay recording are reset before the intro hand-off, and the roaming SA-X stays dormant during the prologue. Works on retail, Special Edition and MARS randomizer ROMs (randomizer ROMs that patch out the intro keep their own shortened intro).
+
 ## 1.3.22 — 2026-12-15
 
 - **Fixed co-op crash in widescreen with Lighting enabled & hardened partner projectile composition.** In widescreen co-op (`16:9` / `Stretch to window`), the netplay runner passed the native `240×160` PPU's OBJ-ID capture buffer into `mf_lighting_overlay` for `284×160` / `304×160` frames, causing a 7–10 KiB heap buffer overread when lighting was enabled (Subtle, Moody, or Retro). `GbaNetplayPresentation` now captures and exposes full-width OBJ-IDs matching the widescreen surface, `activate_timeline` preserves capture state across rollbacks, and co-op projectile/OAM/tile readers use 64-bit ROM bounds and full 16-bit OAM counts.

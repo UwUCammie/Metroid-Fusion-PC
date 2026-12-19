@@ -327,8 +327,10 @@ RecompLauncherCGameOption kOptions[] = {
     {
         "fusion.skip_new_game_intro",
         "Skip new-game intro",
-        "Press Start during the story cutscene of a new file to skip it. "
-        "Without a press it plays as normal.",
+        "Press Start during the new-file prologue in Sector 1, or during the "
+        "new-file intro, to skip straight to the station briefing. Without a "
+        "press the prologue plays in the original Sector 1 room until an X "
+        "parasite touches Samus, then the new-file intro plays.",
         get_skip_intro,
         set_skip_intro,
     },

@@ -70,7 +70,7 @@ set_property(TARGET gbarecomp_runtime PROPERTY COMPILE_DEFINITIONS ${RUNTIME_DEF
 add_executable(MetroidFusionRecomp src/main.cpp src/mf_solo.cpp src/mf_widescreen.cpp
     src/mf_quit.cpp src/mf_skin.cpp src/mf_music_playback.cpp src/mf_sax.cpp
     src/mf_fast_load.cpp src/mf_beta_hud.cpp src/mf_tracker.cpp src/mf_audio_levels.cpp src/mf_replay.cpp
-    src/mf_extras.cpp src/mf_radar.cpp src/mf_infection.cpp src/mf_difficulty.cpp
+    src/mf_extras.cpp src/mf_radar.cpp src/mf_infection.cpp src/mf_difficulty.cpp src/mf_prologue.cpp
     src/mf_difficulty_select.cpp src/mf_language.cpp src/mf_qol.cpp src/mf_lighting.cpp
     "${GBARECOMP_ROOT}/tools/bios_smoke/dispatch_stub.cpp")
 target_sources(MetroidFusionRecomp PRIVATE src/mf_hd_pack.cpp src/lodepng.cpp)
@@ -244,7 +244,7 @@ if(GBARECOMP_NETPLAY)
         src/mf_widescreen.cpp src/mf_solo.cpp src/mf_sax.cpp src/mf_fast_load.cpp
         src/mf_tracker.cpp src/mf_audio_levels.cpp src/mf_replay.cpp src/mf_extras.cpp src/mf_radar.cpp
         src/mf_infection.cpp src/mf_difficulty.cpp src/mf_difficulty_select.cpp src/mf_language.cpp
-        src/mf_qol.cpp src/mf_lighting.cpp src/mf_zoom.cpp "${GBARECOMP_ROOT}/tools/bios_smoke/dispatch_stub.cpp")
+        src/mf_prologue.cpp src/mf_qol.cpp src/mf_lighting.cpp src/mf_zoom.cpp "${GBARECOMP_ROOT}/tools/bios_smoke/dispatch_stub.cpp")
     target_include_directories(mf_coop_features_test PRIVATE src
         "${GBARECOMP_ROOT}/src/runtime" "${GBARECOMP_ROOT}/src/armv4t"
         "${RECOMP_UI_ROOT}/src")

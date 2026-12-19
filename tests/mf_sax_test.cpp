@@ -9,6 +9,7 @@
 #include <vector>
 
 void mf_radar_set_source(int, MfRadarSource, bool) {}
+bool mf_prologue_active() { return false; }
 
 // The difficulty module: the file's difficulty and its SA-X kill count.
 int g_test_difficulty = kMfNormal;
