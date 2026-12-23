@@ -34,6 +34,13 @@ const char* mf_music_track_path(int index);
 // Set (or clear, with NULL/"") a replacement and persist music.ini.
 void mf_music_set_track_path(int index, const char* path);
 
+// Master switch for the whole replacement set (music.ini [Options] enabled,
+// on by default). Off plays the cartridge's own music and sound effects while
+// every configured replacement stays in the list and in music.ini, ready to
+// come back when it is turned on again.
+int mf_music_replacements_enabled(void);
+void mf_music_set_replacements_enabled(int enabled);
+
 // Per-track replacement trim (music.ini [MusicTrim]): playback volume
 // percent (100 = as recorded, clamped 0-200) and loop range in milliseconds
 // (0/0 = whole file). Defaults are volume 100, loop 0/0.

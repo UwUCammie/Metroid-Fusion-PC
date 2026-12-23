@@ -2,6 +2,7 @@
 // Instant pickups, Pickup alerts, independent-machines parity/speedup,
 // and netplay zero-desync custom music shadow mixing.
 
+#include "mf_audio_levels.h"
 #include "mf_coop.h"
 #include "mf_lighting.h"
 #include "mf_music.h"
@@ -10,6 +11,7 @@
 #include "mf_skin_pack.h"
 #include "mf_widescreen.h"
 #include "mf_zoom.h"
+#include "recomp_runtime_ui.h"
 #include "gba_audio.h"
 #include "gba_bios.h"
 #include "gba_bus.h"
@@ -536,6 +538,63 @@ void test_netplay_custom_music_shadow() {
     const bool had_exe_ini = fs::exists(exe_music_ini, ec);
     // Configure replacement for song 4 only (player 0); sfx 200 (player 2) unreplaced.
     mf_music_set_track_path(4, mp3_path.string().c_str());
+
+    // Master switch: off persists in music.ini [Options] while song 4 stays
+    // configured, and comes back on without re-adding the file.
+    CHECK(mf_music_replacements_enabled() == 1, "custom music on by default");
+    mf_music_set_replacements_enabled(0);
+    CHECK(mf_music_replacements_enabled() == 0, "custom music can be turned off");
+    mf_music_reload();
+    CHECK(mf_music_replacements_enabled() == 0,
+          "custom music off state survives a reload from music.ini");
+    CHECK(mf_music_track_path(4) && std::strcmp(mf_music_track_path(4), mp3_path.string().c_str()) == 0,
+          "turning custom music off keeps the configured replacement file");
+    mf_music_set_replacements_enabled(1);
+    mf_music_reload();
+    CHECK(mf_music_replacements_enabled() == 1,
+          "custom music turns back on without re-adding files");
+
+    // Launcher Options page exposes the same switch.
+    int option_count = 0;
+    const RecompLauncherCGameOption* options = mf_game_options(&option_count);
+    const RecompLauncherCGameOption* custom_music_option = nullptr;
+    for (int i = 0; i < option_count; ++i)
+        if (options && options[i].key &&
+            std::strcmp(options[i].key, "fusion.custom_music") == 0)
+            custom_music_option = &options[i];
+    CHECK(custom_music_option && custom_music_option->get && custom_music_option->set,
+          "launcher Options page lists Custom music/SFX");
+    if (custom_music_option) {
+        custom_music_option->set(0);
+        CHECK(custom_music_option->get() == 0, "launcher toggle turns custom music off");
+        custom_music_option->set(1);
+        CHECK(custom_music_option->get() == 1, "launcher toggle turns custom music back on");
+    }
+
+    // In-game menu's Audio section carries the same switch and applies it live.
+    std::size_t audio_item_count = 0;
+    const RecompRuntimeUiItem* audio_items = static_cast<const RecompRuntimeUiItem*>(
+        mf_audio_levels_menu_items(&audio_item_count));
+    bool found_audio_switch = false;
+    for (std::size_t i = 0; i < audio_item_count; ++i)
+        if (audio_items[i].key && audio_items[i].section &&
+            std::strcmp(audio_items[i].key, "fusion.custom_music") == 0 &&
+            std::strcmp(audio_items[i].section, "Audio") == 0 &&
+            audio_items[i].type == RECOMP_RUNTIME_UI_BOOL)
+            found_audio_switch = true;
+    CHECK(found_audio_switch, "in-game Audio section lists Custom music");
+    mf_audio_levels_init("");
+    CHECK(mf_audio_levels_ui_set("fusion.custom_music", 0) == 1 &&
+              mf_music_replacements_enabled() == 0,
+          "in-game Audio switch turns custom music off");
+    int audio_switch_value = -1;
+    CHECK(mf_audio_levels_ui_get("fusion.custom_music", &audio_switch_value) == 1 &&
+              audio_switch_value == 0,
+          "in-game Audio switch reports Custom music off");
+    CHECK(mf_audio_levels_ui_set("fusion.custom_music", 1) == 1 &&
+              mf_music_replacements_enabled() == 1,
+          "in-game Audio switch turns custom music back on");
+    mf_music_reload();
 
     // Set up guest IWRAM: player 0 playing song 4 with TrackVariables.scale = 0x40;
     // player 2 playing sfx 200.

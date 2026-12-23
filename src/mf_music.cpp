@@ -40,6 +40,9 @@ std::array<std::string, MF_MUSIC_TRACK_COUNT> g_paths;
 std::array<int, MF_MUSIC_TRACK_COUNT> g_trim_volume{};
 std::array<int, MF_MUSIC_TRACK_COUNT> g_loop_start_ms{};
 std::array<int, MF_MUSIC_TRACK_COUNT> g_loop_end_ms{};
+// Master switch (music.ini [Options] enabled). The list itself is never
+// cleared by it: off only stops the overlay from using the replacements.
+bool g_enabled = true;
 bool g_loaded = false;
 
 std::string exe_dir();
@@ -79,6 +82,7 @@ std::string trim(std::string s) {
 void load_locked() {
     if (g_loaded) return;
     g_loaded = true;
+    g_enabled = true;
     for (auto& path : g_paths) path.clear();
     g_trim_volume.fill(100);
     g_loop_start_ms.fill(0);
@@ -90,19 +94,32 @@ void load_locked() {
     char line[2048];
     bool in_music = false;
     bool in_trim = false;
+    bool in_options = false;
     while (std::fgets(line, sizeof(line), f)) {
         std::string text = trim(line);
         if (text.empty() || text[0] == ';' || text[0] == '#') continue;
         if (text.front() == '[' && text.back() == ']') {
             in_music = text == "[Music]";
             in_trim = text == "[MusicTrim]";
+            in_options = text == "[Options]";
             continue;
         }
         const std::size_t eq = text.find('=');
         if (eq == std::string::npos) continue;
         const std::string key = trim(text.substr(0, eq));
         const std::string value = trim(text.substr(eq + 1));
-        if (in_music) {
+        if (in_options) {
+            // enabled = 0 (or off/false/no) plays the cartridge's own audio
+            // while keeping every replacement below.
+            if (key == "enabled") {
+                std::string v;
+                for (char c : value)
+                    v.push_back(static_cast<char>(
+                        std::tolower(static_cast<unsigned char>(c))));
+                g_enabled = !(v == "0" || v == "off" || v == "false" ||
+                              v == "no" || v == "disabled");
+            }
+        } else if (in_music) {
             if (key.empty() ||
                 !std::all_of(key.begin(), key.end(),
                              [](unsigned char c) { return std::isdigit(c) != 0; }))
@@ -144,6 +161,9 @@ void save_locked() {
     std::fputs("; Metroid Fusion custom music and sound effect replacements.\n", f);
     std::fputs("; Keys are sound ids: 0-99 songs, 100-744 sound effects.\n", f);
     std::fputs("; OGG Vorbis (.ogg) is the recommended format.\n", f);
+    std::fputs("[Options]\n", f);
+    std::fputs("; enabled = 0 plays the cartridge's own audio and keeps the list.\n", f);
+    std::fprintf(f, "enabled = %d\n", g_enabled ? 1 : 0);
     std::fputs("[Music]\n", f);
     for (int i = 0; i < MF_MUSIC_TRACK_COUNT; ++i) {
         const std::string& path = g_paths[static_cast<std::size_t>(i)];
@@ -907,6 +927,19 @@ extern "C" const char* mf_music_track_path(int index) {
 
 extern "C" void mf_music_set_track_path(int index, const char* path) {
     provider_set(nullptr, index, path);
+}
+
+extern "C" int mf_music_replacements_enabled(void) {
+    load_locked();
+    return g_enabled ? 1 : 0;
+}
+
+extern "C" void mf_music_set_replacements_enabled(int enabled) {
+    load_locked();
+    const bool next = enabled != 0;
+    if (g_enabled == next) return;
+    g_enabled = next;
+    save_locked();
 }
 
 extern "C" void mf_music_track_trim(int index, int* volume, int* loop_start_ms,

@@ -197,6 +197,9 @@ const char* mf_music_track_path(int index) {
     return g_paths[index].c_str();
 }
 
+int g_replacements_enabled = 1;
+int mf_music_replacements_enabled(void) { return g_replacements_enabled; }
+
 int g_trim_volume[MF_MUSIC_TRACK_COUNT];
 int g_trim_loop_start_ms[MF_MUSIC_TRACK_COUNT];
 int g_trim_loop_end_ms[MF_MUSIC_TRACK_COUNT];
@@ -395,6 +398,24 @@ int main(int argc, char** argv) {
             CHECK(scale(bomb_player2) == 0x40);  // restored at 100
         }
     }
+
+    // 13. Master switch off (music.ini [Options] enabled = 0 / launcher
+    //     Options / in-game Audio menu): the configured replacement is left
+    //     in place but ignored and the cartridge plays its own sound again;
+    //     switching it back on brings the replacement back at once.
+    mf_music_set_mix_volumes(100, 100);
+    w16(kMusicInfo + 0x1C, kTitle);
+    play(0, kTitle);
+    CHECK(wait_for_audio());
+    CHECK(scale(0) == 0);
+    g_replacements_enabled = 0;
+    frame();                              // stops the overlay at once
+    CHECK(scale(0) == 0x40);              // cartridge title unmuted
+    CHECK(frame() == 0);                  // overlay silent while off
+    CHECK(frame() == 0);                  // ...including any SFX in flight
+    g_replacements_enabled = 1;
+    CHECK(wait_for_audio());              // replacement comes back
+    CHECK(scale(0) == 0);
 
     if (g_failures) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);

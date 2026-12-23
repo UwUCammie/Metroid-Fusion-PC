@@ -17,6 +17,8 @@ extern "C" void mf_music_set_mix_volumes(int music, int sfx);
 extern "C" int mf_music_now_playing(int* out_ids, int max_players);
 extern "C" const char* mf_music_track_name(int index);
 extern "C" const char* mf_music_track_path(int index);
+extern "C" int mf_music_replacements_enabled(void);
+extern "C" void mf_music_set_replacements_enabled(int enabled);
 
 namespace {
 
@@ -25,6 +27,7 @@ constexpr const char* kSfxKey = "sfx_volume";
 constexpr const char* kMusicItem = "fusion.music_volume";
 constexpr const char* kSfxItem = "fusion.sfx_volume";
 constexpr const char* kNowPlayingItem = "fusion.now_playing";
+constexpr const char* kCustomMusicItem = "fusion.custom_music";
 
 std::string g_config_path;
 bool g_active = false;   // solo run (the levels only apply there)
@@ -52,6 +55,12 @@ const RecompRuntimeUiItem kMenuItems[] = {
      "Volume of sound effects, separately from the music. Also on the "
      "launcher's Audio page.",
      RECOMP_RUNTIME_UI_INT, 0, 100, 5, nullptr, 0, nullptr},
+    {kCustomMusicItem, "Audio", "Custom music",
+     "Plays the replacement songs and sound effects added under Custom "
+     "Music/SFX in the launcher. Unchecked, the game plays its own music "
+     "and sound effects while your files stay configured, ready to come "
+     "back without adding them again.",
+     RECOMP_RUNTIME_UI_BOOL, 0, 0, 0, nullptr, 0, nullptr},
 };
 
 }  // namespace
@@ -100,6 +109,10 @@ const void* mf_audio_levels_menu_items(std::size_t* count) {
 
 int mf_audio_levels_ui_get(const char* key, int* value_out) {
     if (!key) return 0;
+    if (!std::strcmp(key, kCustomMusicItem)) {
+        if (value_out) *value_out = mf_music_replacements_enabled() ? 1 : 0;
+        return 1;
+    }
     int* level = !std::strcmp(key, kMusicItem) ? &g_music
                : !std::strcmp(key, kSfxItem)   ? &g_sfx
                                                : nullptr;
@@ -130,6 +143,11 @@ int mf_audio_levels_ui_get_text(const char* key, char* buf, std::size_t len) {
 
 int mf_audio_levels_ui_set(const char* key, int value) {
     if (!key) return 0;
+    if (!std::strcmp(key, kCustomMusicItem)) {
+        if (!g_active) return 1;
+        mf_music_set_replacements_enabled(value != 0);
+        return 1;
+    }
     const bool music = !std::strcmp(key, kMusicItem);
     if (!music && std::strcmp(key, kSfxItem) != 0) return 0;
     if (!g_active) return 1;
@@ -141,7 +159,8 @@ int mf_audio_levels_ui_set(const char* key, int value) {
 }
 
 int mf_audio_levels_ui_enabled(const char* key) {
-    if (key && (!std::strcmp(key, kMusicItem) || !std::strcmp(key, kSfxItem)))
+    if (key && (!std::strcmp(key, kMusicItem) || !std::strcmp(key, kSfxItem) ||
+                !std::strcmp(key, kCustomMusicItem)))
         return g_active ? 1 : 0;
     return 1;
 }

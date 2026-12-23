@@ -8,6 +8,7 @@
 #include "mf_options.h"
 
 #include "launcher_ini.h"
+#include "mf_music.h"
 #include "../gbarecomp/src/gba/sha1.h"
 
 #include <algorithm>
@@ -232,6 +233,10 @@ int get_map_stats() { return read_option("map_stats") ? 1 : 0; }
 void set_map_stats(int value) { write_option("map_stats", value); }
 int get_no_low_health_alarm() { return read_option("no_low_health_alarm") ? 1 : 0; }
 void set_no_low_health_alarm(int value) { write_option("no_low_health_alarm", value); }
+// Custom music/SFX replacements: the master switch lives beside the list in
+// music.ini ([Options] enabled), so the files never have to be removed.
+int get_custom_music() { return mf_music_replacements_enabled() ? 1 : 0; }
+void set_custom_music(int value) { mf_music_set_replacements_enabled(value); }
 
 // Cheats page (also in the in-game menu's Cheats section, mf_extras.cpp).
 int get_infinite_health() { return read_option("infinite_health") ? 1 : 0; }
@@ -389,6 +394,18 @@ RecompLauncherCGameOption kOptions[] = {
         "Silences the beeping when energy is low. Single player only.",
         get_no_low_health_alarm,
         set_no_low_health_alarm,
+    },
+    {
+        "fusion.custom_music",
+        "Custom music/SFX",
+        "Plays the replacement songs and sound effects added in Custom "
+        "Music/SFX. Unchecked, the game plays its own music and sound "
+        "effects while every file you added stays configured (music.ini "
+        "[Options] enabled = 0), so checking it again brings them all back "
+        "without adding them a second time. Can also be changed in the "
+        "in-game menu's Audio section, where it applies at once.",
+        get_custom_music,
+        set_custom_music,
     },
     {
         "fusion.qol_skip_adam",

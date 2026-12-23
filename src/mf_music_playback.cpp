@@ -233,6 +233,8 @@ Fetch fetch_song(const std::string& path, SongPtr& out) {
 }
 
 void prefetch_configured() {
+    // Nothing to warm up while the replacement overlay is switched off.
+    if (mf_music_replacements_enabled() == 0) return;
     std::unordered_set<std::string> seen;
     for (int i = 0; i < MF_MUSIC_TRACK_COUNT; ++i) {
         const char* p = mf_music_track_path(i);
@@ -301,6 +303,9 @@ const std::vector<int>* ids_for_header(uint32_t header) {
 }
 
 bool has_replacement(int id) {
+    // The master switch (launcher Options / in-game Audio menu) turns the
+    // whole overlay off without touching the configured files.
+    if (mf_music_replacements_enabled() == 0) return false;
     const char* p = mf_music_track_path(id);
     return p && p[0];
 }
@@ -732,6 +737,12 @@ void update_from_guest(bool mutate_guest) {
     }
     const bool lowered =
         (bus_read_u8(kMusicInfo + kMusicInfoVolumeDown) & 0x80) != 0;
+    // Switched off (music.ini [Options] enabled = 0 / Options / Audio menu):
+    // stop the overlay at once. Loops and one-shots alike go silent (no fade
+    // or tail left playing) and every replaced player gets its cartridge
+    // sound back below.
+    const bool overlay_on = mf_music_replacements_enabled() != 0;
+    if (!overlay_on) g_tails.clear();
     bool any_muted = false;
 
     for (int p = 0; p < kPlayers; ++p) {
@@ -753,12 +764,15 @@ void update_from_guest(bool mutate_guest) {
         const int id = playing ? resolve_sound(p, header) : -1;
         g_now_playing[p].store(id);
         if (playing) g_player_is_music[p] = id >= 0 ? id < 100 : p < 2;
-        const char* path = id >= 0 ? mf_music_track_path(id) : nullptr;
+        const char* path = has_replacement(id) ? mf_music_track_path(id) : nullptr;
         const bool replaced = path && path[0];
         Voice& v = player.voice;
 
         if (!replaced) {
-            if (v.active()) release_voice(v);
+            if (v.active()) {
+                if (overlay_on) release_voice(v);
+                else v.stop();
+            }
             if (player.muted) {
                 if (mutate_guest && playing) set_player_scale(track, restore);
                 player.muted = false;
