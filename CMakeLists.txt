@@ -219,6 +219,11 @@ target_include_directories(mf_sax_tests PRIVATE
 target_link_gbarecomp_runtime_stack(mf_sax_tests game_launcher_ui)
 add_test(NAME mf_sax_tests COMMAND mf_sax_tests)
 
+add_executable(mf_no_freeze_tests tests/mf_no_freeze_test.cpp
+    src/mf_text_no_freeze.cpp)
+target_include_directories(mf_no_freeze_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+add_test(NAME mf_no_freeze_tests COMMAND mf_no_freeze_tests)
+
 add_executable(mf_quit_tests tests/mf_quit_test.cpp src/mf_quit.cpp
     "${GBARECOMP_ROOT}/src/gba/sha1.cpp")
 target_include_directories(mf_quit_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")

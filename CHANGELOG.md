@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed "No item/event freeze" on MARS 0.19 randomizer ROMs (and other relocated-helper builds).** The in-memory no-freeze patch required MARS's `MessageBanner_RemovalInit` finish helper at a fixed address (`0x08104D6A`), but MARS's music/SFX shuffle release relocates that helper (e.g. `0x08087D00`), so the patch aborted with an unsupported-ROM error and banners stayed frozen. It now recognises the MARS finish call by its Thumb `BL` encoding and an in-ROM target. Already-patched ROMs whose external no-freeze patcher used a different sprite-cull margin (`0x80`) are also recognised instead of rejected. Covered by the new `mf_no_freeze_tests`.
+
 ## 1.3.22 — 2026-12-15
 
 - **Fixed co-op crash in widescreen with Lighting enabled & hardened partner projectile composition.** In widescreen co-op (`16:9` / `Stretch to window`), the netplay runner passed the native `240×160` PPU's OBJ-ID capture buffer into `mf_lighting_overlay` for `284×160` / `304×160` frames, causing a 7–10 KiB heap buffer overread when lighting was enabled (Subtle, Moody, or Retro). `GbaNetplayPresentation` now captures and exposes full-width OBJ-IDs matching the widescreen surface, `activate_timeline` preserves capture state across rollbacks, and co-op projectile/OAM/tile readers use 64-bit ROM bounds and full 16-bit OAM counts.

@@ -206,7 +206,6 @@ constexpr std::uint32_t kFinishCollectingTank = 0x0806C498u;
 
 constexpr std::uint32_t kMarsRemovalCallSite = 0x0802ABB0u;
 constexpr std::uint32_t kVanillaRemovalCallSite = 0x0802ABBCu;
-constexpr std::uint32_t kMarsFinishHelper = 0x08104D6Au;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -254,6 +253,55 @@ std::array<std::uint8_t, 4> thumb_bl(std::uint32_t src, std::uint32_t dst) {
             static_cast<std::uint8_t>(hw1 >> 8),
             static_cast<std::uint8_t>(hw2 & 0xFF),
             static_cast<std::uint8_t>(hw2 >> 8)};
+}
+
+// Thumb-2 BL is a pair of halfwords: 11110 S imm10 / 11 J1 1 J2 imm11.
+bool is_thumb_bl(const std::array<std::uint8_t, 4>& raw) {
+    const std::uint16_t hw1 =
+        static_cast<std::uint16_t>(raw[0] | (raw[1] << 8));
+    const std::uint16_t hw2 =
+        static_cast<std::uint16_t>(raw[2] | (raw[3] << 8));
+    return (hw1 & 0xF800u) == 0xF000u && (hw2 & 0xD000u) == 0xD000u;
+}
+
+std::uint32_t thumb_bl_target(std::uint32_t src,
+                              const std::array<std::uint8_t, 4>& raw) {
+    const std::uint16_t hw1 =
+        static_cast<std::uint16_t>(raw[0] | (raw[1] << 8));
+    const std::uint16_t hw2 =
+        static_cast<std::uint16_t>(raw[2] | (raw[3] << 8));
+    const std::uint32_t s = (hw1 >> 10) & 1u;
+    const std::uint32_t imm10 = hw1 & 0x3FFu;
+    const std::uint32_t j1 = (hw2 >> 13) & 1u;
+    const std::uint32_t j2 = (hw2 >> 11) & 1u;
+    const std::uint32_t imm11 = hw2 & 0x7FFu;
+    const std::uint32_t i1 = (j1 ^ s) ? 0u : 1u;
+    const std::uint32_t i2 = (j2 ^ s) ? 0u : 1u;
+    std::uint32_t offset = (s << 24) | (i1 << 23) | (i2 << 22) |
+                           (imm10 << 12) | (imm11 << 1);
+    if (s) offset |= 0xFE000000u;  // sign-extend the 25-bit displacement
+    return src + 4u + offset;
+}
+
+bool in_rom(std::uint32_t addr, std::size_t size) {
+    return addr >= kRomBase &&
+           static_cast<std::size_t>(addr - kRomBase) + 2u <= size;
+}
+
+// The no-freeze patcher has shipped with different SpriteCheckOnScreen
+// margins (0x58 in this port and Randovania's "No Text Freeze" output, 0x80
+// in some external builds, 0xF0 for the adaptive view). They all produce the
+// same instruction sequence with only the `adds r1, #imm` byte differing, so
+// accept any of them as already extended instead of rejecting the ROM.
+bool sprite_cull_extended(const std::vector<std::uint8_t>& rom) {
+    constexpr std::size_t kMarginByte = 16;
+    const std::size_t off = kSpriteCullSite - kRomBase;
+    if (off + std::size(kSpriteCullPatched) > rom.size()) return false;
+    for (std::size_t i = 0; i < std::size(kSpriteCullPatched); ++i) {
+        if (i == kMarginByte) continue;
+        if (rom[off + i] != kSpriteCullPatched[i]) return false;
+    }
+    return true;
 }
 
 std::vector<std::uint8_t> build_mars_tank_cave(std::uint32_t addr) {
@@ -324,8 +372,17 @@ bool patch_rom(const std::vector<std::uint8_t>& src, bool mars,
         std::copy_n(src.begin() + off, 4, value.begin());
         return value;
     };
+    // MARS relocates the MessageBanner_RemovalInit finish helper
+    // (@MessageBoxClosingHijack) whenever its injected code layout changes
+    // (the 0.19 music/SFX shuffle release moved it from 0x08104D6A to
+    // 0x08087D00), so recognise the MARS call by its Thumb BL encoding and a
+    // target inside the ROM instead of a fixed helper address. The patch
+    // leaves this call untouched.
+    const auto mars_removal_bl = read_bl_at(kMarsRemovalCallSite);
     const bool removal_is_mars =
-        read_bl_at(kMarsRemovalCallSite) == thumb_bl(kMarsRemovalCallSite, kMarsFinishHelper);
+        is_thumb_bl(mars_removal_bl) &&
+        in_rom(thumb_bl_target(kMarsRemovalCallSite, mars_removal_bl),
+               src.size());
     const bool removal_is_vanilla =
         read_bl_at(kVanillaRemovalCallSite) == thumb_bl(kVanillaRemovalCallSite, kFinishCollectingTank);
 
@@ -341,8 +398,7 @@ bool patch_rom(const std::vector<std::uint8_t>& src, bool mars,
         matches(src, kCave, kDisplayCaveBytes) &&
         matches(src, tank_site, tank_bl) &&
         matches(src, kCaveTank, tank_cave) &&
-        (matches(src, kSpriteCullSite, kSpriteCullPatched) ||
-         matches(src, kSpriteCullSite, kSpriteCullWide)) &&
+        sprite_cull_extended(src) &&
         (!mars || (matches(src, kRoomloadHook, roomload_bl) &&
                    matches(src, kCaveRoomload, kRoomloadCaveBytes))) &&
         (!mars || tank_init_cleared)) {
@@ -360,9 +416,7 @@ bool patch_rom(const std::vector<std::uint8_t>& src, bool mars,
                            "at 0x0806C3D8"
                          : "unsupported ROM: vanilla tank init site does not "
                            "match at 0x0802A99E");
-    const bool sprite_already =
-        matches(src, kSpriteCullSite, kSpriteCullPatched) ||
-        matches(src, kSpriteCullSite, kSpriteCullWide);
+    const bool sprite_already = sprite_cull_extended(src);
     if (!sprite_already &&
         !matches(src, kSpriteCullSite, kSpriteCullOriginal))
         return fail("unsupported ROM: sprite culling code does not match at "
@@ -372,9 +426,9 @@ bool patch_rom(const std::vector<std::uint8_t>& src, bool mars,
                     "match at 0x0802A99E");
     if (!removal_is_mars && !removal_is_vanilla)
         return fail("unsupported ROM: MessageBanner_RemovalInit finish call does "
-                    "not match at 0x0802ABB0");
+                    "not match at 0x0802ABB0 or 0x0802ABBC");
     if (mars && !removal_is_mars)
-        return fail("MARS tank finish helper layout does not match");
+        return fail("MARS tank finish helper call does not match at 0x0802ABB0");
     if (!mars && !removal_is_vanilla)
         return fail("vanilla tank finish call layout does not match");
 
