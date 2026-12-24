@@ -1,0 +1,271 @@
+namespace mf.core
+
+// ARMv4T CPU foundations: condition codes, the barrel shifter and the
+// arithmetic flag rules.
+//
+// Port of arm-recomp-core's condition_codes.h and the shifter / flag helpers
+// in interpreter.cpp, so the Blood CPU computes carry and overflow exactly
+// like the C++ core. Pure functions: no state, no bus.
+
+@derive(Copy)
+pub enum Cond {
+    EQ,
+    NE,
+    CS,
+    CC,
+    MI,
+    PL,
+    VS,
+    VC,
+    HI,
+    LS,
+    GE,
+    LT,
+    GT,
+    LE,
+    AL,
+    NV,
+}
+
+@derive(Copy)
+pub struct Flags {
+    n: bool,
+    z: bool,
+    c: bool,
+    v: bool,
+}
+
+pub fn Flags.of(bits: u64) -> Flags {
+    Flags {
+        n: (bits & 8) != 0,
+        z: (bits & 4) != 0,
+        c: (bits & 2) != 0,
+        v: (bits & 1) != 0,
+    }
+}
+
+pub fn Flags.n(f: Flags) -> bool { f.n }
+pub fn Flags.z(f: Flags) -> bool { f.z }
+pub fn Flags.c(f: Flags) -> bool { f.c }
+pub fn Flags.v(f: Flags) -> bool { f.v }
+
+// CPSR bits 31..28: N Z C V.
+pub fn Flags.from_cpsr(cpsr: u32) -> Flags {
+    Flags {
+        n: (cpsr & 0x80000000) != 0,
+        z: (cpsr & 0x40000000) != 0,
+        c: (cpsr & 0x20000000) != 0,
+        v: (cpsr & 0x10000000) != 0,
+    }
+}
+
+pub fn Flags.to_cpsr(f: Flags) -> u32 {
+    let bits: u32 = 0
+    if f.n { bits |= 0x80000000 }
+    if f.z { bits |= 0x40000000 }
+    if f.c { bits |= 0x20000000 }
+    if f.v { bits |= 0x10000000 }
+    bits
+}
+
+// The raw 4-bit encoding of a condition.
+pub fn cond_code(c: Cond) -> u32 {
+    if c is .EQ { return 0 }
+    if c is .NE { return 1 }
+    if c is .CS { return 2 }
+    if c is .CC { return 3 }
+    if c is .MI { return 4 }
+    if c is .PL { return 5 }
+    if c is .VS { return 6 }
+    if c is .VC { return 7 }
+    if c is .HI { return 8 }
+    if c is .LS { return 9 }
+    if c is .GE { return 10 }
+    if c is .LT { return 11 }
+    if c is .GT { return 12 }
+    if c is .LE { return 13 }
+    if c is .AL { return 14 }
+    15
+}
+
+// Does the condition hold for these flags? NV never holds on ARMv4T.
+pub fn cond_holds(cond: Cond, f: Flags) -> bool {
+    if cond is .EQ { return f.z }
+    if cond is .NE { return !f.z }
+    if cond is .CS { return f.c }
+    if cond is .CC { return !f.c }
+    if cond is .MI { return f.n }
+    if cond is .PL { return !f.n }
+    if cond is .VS { return f.v }
+    if cond is .VC { return !f.v }
+    if cond is .HI { return f.c && !f.z }
+    if cond is .LS { return !f.c || f.z }
+    if cond is .GE { return f.n == f.v }
+    if cond is .LT { return f.n != f.v }
+    if cond is .GT { return !f.z && (f.n == f.v) }
+    if cond is .LE { return f.z || (f.n != f.v) }
+    if cond is .AL { return true }
+    false
+}
+
+// The 4-bit field of an instruction, as the enum.
+pub fn cond_of(bits: u32) -> Cond {
+    let n = bits & 15
+    if n == 0 { return .EQ }
+    if n == 1 { return .NE }
+    if n == 2 { return .CS }
+    if n == 3 { return .CC }
+    if n == 4 { return .MI }
+    if n == 5 { return .PL }
+    if n == 6 { return .VS }
+    if n == 7 { return .VC }
+    if n == 8 { return .HI }
+    if n == 9 { return .LS }
+    if n == 10 { return .GE }
+    if n == 11 { return .LT }
+    if n == 12 { return .GT }
+    if n == 13 { return .LE }
+    if n == 14 { return .AL }
+    .NV
+}
+
+@derive(Copy)
+pub enum ShiftType {
+    LSL,
+    LSR,
+    ASR,
+    ROR,
+    RRX,
+}
+
+@derive(Copy)
+pub struct ShiftResult {
+    value: u32,
+    carry: bool,
+}
+
+pub fn ShiftResult.value(r: ShiftResult) -> u32 { r.value }
+pub fn ShiftResult.carry(r: ShiftResult) -> bool { r.carry }
+
+@derive(Copy)
+pub struct ShiftInput {
+    zero_in_encoding: bool,  // immediate-form shift whose count field was 0
+    carry_in: bool,          // CPSR.C, for RRX and unshifted register operands
+}
+
+pub fn ShiftInput.immediate() -> ShiftInput {
+    ShiftInput { zero_in_encoding: true, carry_in: false }
+}
+
+pub fn ShiftInput.registers(carry_in: bool) -> ShiftInput {
+    ShiftInput { zero_in_encoding: false, carry_in }
+}
+
+// An immediate-form shift whose count field was literally zero (LSR #0 and
+// ASR #0 mean #32; LSL #0 is no shift with carry unchanged).
+pub fn ShiftInput.encoded(carry_in: bool) -> ShiftInput {
+    ShiftInput { zero_in_encoding: true, carry_in }
+}
+
+// Shifter operand value and carry-out. `input.zero_in_encoding` says the
+// count field was literally 0 in an immediate-form shift, where LSR #0 and
+// ASR #0 mean #32; register-form #0 means "no shift".
+pub fn do_shift(rm: u32, kind: ShiftType, count: u32, input: ShiftInput) -> ShiftResult {
+    let count_is_zero_in_encoding = input.zero_in_encoding
+    let cpsr_c = input.carry_in
+    if kind is .LSL {
+        if count == 0 { return ShiftResult { value: rm, carry: cpsr_c } }
+        if count < 32 { return ShiftResult { value: rm << count, carry: ((rm >> (32 - count)) & 1) != 0 } }
+        if count == 32 { return ShiftResult { value: 0, carry: (rm & 1) != 0 } }
+        return ShiftResult { value: 0, carry: false }
+    }
+    if kind is .LSR {
+        if count == 0 {
+            if count_is_zero_in_encoding {
+                return ShiftResult { value: 0, carry: ((rm >> 31) & 1) != 0 }
+            }
+            return ShiftResult { value: rm, carry: cpsr_c }
+        }
+        if count < 32 { return ShiftResult { value: rm >> count, carry: ((rm >> (count - 1)) & 1) != 0 } }
+        if count == 32 { return ShiftResult { value: 0, carry: ((rm >> 31) & 1) != 0 } }
+        return ShiftResult { value: 0, carry: false }
+    }
+    if kind is .ASR {
+        if count == 0 {
+            if count_is_zero_in_encoding {
+                let fill = if (rm & 0x80000000) != 0 { 0xFFFFFFFF } else { 0 }
+                return ShiftResult { value: fill, carry: ((rm >> 31) & 1) != 0 }
+            }
+            return ShiftResult { value: rm, carry: cpsr_c }
+        }
+        if count < 32 {
+            return ShiftResult { value: asr(rm, count), carry: ((rm >> (count - 1)) & 1) != 0 }
+        }
+        let fill = if (rm & 0x80000000) != 0 { 0xFFFFFFFF } else { 0 }
+        return ShiftResult { value: fill, carry: ((rm >> 31) & 1) != 0 }
+    }
+    if kind is .ROR {
+        if count == 0 { return ShiftResult { value: rm, carry: cpsr_c } }
+        let v = rotr32(rm, count)
+        return ShiftResult { value: v, carry: (v & 0x80000000) != 0 }
+    }
+    // RRX: 33-bit rotate through carry.
+    let v = (rm >> 1) | (if cpsr_c { 0x80000000 } else { 0 })
+    ShiftResult { value: v, carry: (rm & 1) != 0 }
+}
+
+@derive(Copy)
+pub struct ArithResult {
+    value: u32,
+    flags: Flags,
+}
+
+pub fn ArithResult.value(r: ArithResult) -> u32 { r.value }
+pub fn ArithResult.flags(r: ArithResult) -> Flags { r.flags }
+
+// a + b + carry_in, with N/Z/C/V.
+pub fn add_with_carry(a: u32, b: u32, carry_in: bool) -> ArithResult {
+    let sum = a.to_u64() + b.to_u64() + (if carry_in { 1 } else { 0 })
+    let value = (sum & 0xFFFFFFFF).to_u32()
+    ArithResult {
+        value,
+        flags: Flags {
+            n: (value & 0x80000000) != 0,
+            z: value == 0,
+            c: sum > 0xFFFFFFFF,
+            v: ((a ^ value) & (b ^ value) & 0x80000000) != 0,
+        },
+    }
+}
+
+// a - b - (1 - carry_in): the ARM convention where carry_in == 1 means no
+// borrow, i.e. ADC(a, ~b, carry_in).
+pub fn sub_with_carry(a: u32, b: u32, carry_in: bool) -> ArithResult {
+    add_with_carry(a, b ^ 0xFFFFFFFF, carry_in)
+}
+
+// Sign-extend the low `bits` of `v`.
+pub fn sign_extend(v: u32, bits: u32) -> u32 {
+    if bits == 0 || bits >= 32 { return v }
+    let mask = (1 << bits) - 1
+    let low = v & mask
+    if (low & (1 << (bits - 1))) != 0 {
+        return low | (0xFFFFFFFF << bits)
+    }
+    low
+}
+
+fn rotr32(v: u32, r: u32) -> u32 {
+    let count = r & 31
+    if count == 0 { return v }
+    (v >> count) | (v << (32 - count))
+}
+
+fn asr(v: u32, count: u32) -> u32 {
+    if count == 0 { return v }
+    let shifted = v >> count
+    if (v & 0x80000000) != 0 {
+        return shifted | (0xFFFFFFFF << (32 - count))
+    }
+    shifted
+}

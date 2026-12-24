@@ -1,0 +1,454 @@
+namespace mf.core
+
+// THUMB-state instruction decoder.
+//
+// Port of arm-recomp-core's profiles/armv4t_gba/thumb_decode.cpp: the same
+// 19 format fan-out, field mappings and special cases (NEG, shift-by-register,
+// PUSH/POP flag synthesis, BL halves). Undefined encodings decode as
+// `Op.Undefined`.
+
+fn zero_thumb(hw: u16, pc: u32) -> Instr {
+    let i = zero_instr(hw.to_u32(), pc)
+    i.cond = .AL
+    i.thumb = true
+    i
+}
+
+fn thumb_undefined(hw: u16, pc: u32) -> Instr {
+    let i = zero_thumb(hw, pc)
+    i.op = .Undefined
+    i.undefined = true
+    i
+}
+
+// Format 1: 000 OP imm5 Rs Rd (LSL/LSR/ASR #imm).
+fn fmt1_shift_imm(hw: u16, pc: u32) -> Instr {
+    let i = zero_thumb(hw, pc)
+    let op = field(hw.to_u32(), 12, 11)
+    let imm5 = field(hw.to_u32(), 10, 6)
+    let rs = field(hw.to_u32(), 5, 3).to_u8()
+    let rd = field(hw.to_u32(), 2, 0).to_u8()
+    i.op = .Mov
+    i.set_flags = true
+    i.rd = rd
+    i.op2 = .Shifted { rm: rs, kind: shift_kind_of(op), by_register: false, amount: imm5.to_u8() }
+    if op > 2 { return thumb_undefined(hw, pc) }
+    i
+}
+
+// Format 2: 00011 I OP Rn|imm3 Rs Rd (ADD/SUB).
+fn fmt2_add_sub(hw: u16, pc: u32) -> Instr {
+    let i = zero_thumb(hw, pc)
+    let i_bit = bit_at(hw.to_u32(), 10)
+    let sub = bit_at(hw.to_u32(), 9)
+    let rn_or_imm = field(hw.to_u32(), 8, 6).to_u8()
+    let rs = field(hw.to_u32(), 5, 3).to_u8()
+    let rd = field(hw.to_u32(), 2, 0).to_u8()
+    i.op = if sub { .Sub } else { .Add }
+    i.set_flags = true
+    i.rd = rd
+    i.rn = rs
+    if i_bit {
+        i.op2 = .Imm { value: rn_or_imm.to_u32(), carry: .Unchanged }
+    } else {
+        i.op2 = .Shifted { rm: rn_or_imm, kind: .LSL, by_register: false, amount: 0 }
+    }
+    i
+}
+
+// Format 3: 001 OP Rd imm8 (MOV/CMP/ADD/SUB immediate).
+fn fmt3_alu_imm(hw: u16, pc: u32) -> Instr {
+    let i = zero_thumb(hw, pc)
+    let op = field(hw.to_u32(), 12, 11)
+    let rd = field(hw.to_u32(), 10, 8).to_u8()
+    let imm = field(hw.to_u32(), 7, 0)
+    if op == 0 {
+        i.op = .Mov
+    } else if op == 1 {
+        i.op = .Cmp
+    } else if op == 2 {
+        i.op = .Add
+    } else {
+        i.op = .Sub
+    }
+    i.set_flags = true
+    i.rd = rd
+    i.rn = rd
+    i.op2 = .Imm { value: imm, carry: .Unchanged }
+    i
+}
+
+// Format 4: 010000 OP Rs Rd (ALU register-register).
+fn fmt4_alu_reg(hw: u16, pc: u32) -> Instr {
+    let i = zero_thumb(hw, pc)
+    let op = field(hw.to_u32(), 9, 6)
+    let rs = field(hw.to_u32(), 5, 3).to_u8()
+    let rd = field(hw.to_u32(), 2, 0).to_u8()
+    i.op = thumb_alu_op(op)
+    i.set_flags = true
+    i.rd = rd
+    i.rn = rd
+    if i.op is .Mul {
+        i.rm = rd
+        i.rs = rs
+        return i
+    }
+    // NEG Rd, Rs is RSB Rd, Rs, #0.
+    if op == 9 {
+        i.rn = rs
+        i.op2 = .Imm { value: 0, carry: .Unchanged }
+        return i
+    }
+    // Shift-by-register variants: Rd shifted by Rs[7:0].
+    if op == 2 || op == 3 || op == 4 || op == 7 {
+        let kind = if op == 2 { ShiftType.LSL } else if op == 3 { ShiftType.LSR } else if op == 4 { ShiftType.ASR } else { ShiftType.ROR }
+        i.op2 = .Shifted { rm: rd, kind, by_register: true, amount: rs }
+        return i
+    }
+    i.op2 = .Shifted { rm: rs, kind: .LSL, by_register: false, amount: 0 }
+    i
+}
+
+fn thumb_alu_op(op: u32) -> Op {
+    if op == 0 { return .And }
+    if op == 1 { return .Eor }
+    if op == 2 { return .Mov }
+    if op == 3 { return .Mov }
+    if op == 4 { return .Mov }
+    if op == 5 { return .Adc }
+    if op == 6 { return .Sbc }
+    if op == 7 { return .Mov }
+    if op == 8 { return .Tst }
+    if op == 9 { return .Rsb }
+    if op == 10 { return .Cmp }
+    if op == 11 { return .Cmn }
+    if op == 12 { return .Orr }
+    if op == 13 { return .Mul }
+    if op == 14 { return .Bic }
+    .Mvn
+}
+
+// Format 5: 010001 OP H1 H2 Rs Rd (hi-register ops and BX).
+fn fmt5_hi_reg(hw: u16, pc: u32) -> Instr {
+    let i = zero_thumb(hw, pc)
+    let op = field(hw.to_u32(), 9, 8)
+    let h1 = bit_at(hw.to_u32(), 7)
+    let h2 = bit_at(hw.to_u32(), 6)
+    let rs = (field(hw.to_u32(), 5, 3) | (if h2 { 8 } else { 0 })).to_u8()
+    let rd = (field(hw.to_u32(), 2, 0) | (if h1 { 8 } else { 0 })).to_u8()
+    if op == 3 {
+        i.op = .Bx
+        i.rm = rs
+        i.branch = true
+        i.indirect = true
+        if i.rm == 14 { i.ret = true }
+        return i
+    }
+    if op == 0 {
+        i.op = .Add
+        i.set_flags = false
+    } else if op == 1 {
+        i.op = .Cmp
+        i.set_flags = true
+    } else {
+        i.op = .Mov
+        i.set_flags = false
+    }
+    i.rd = rd
+    i.rn = rd
+    i.op2 = .Shifted { rm: rs, kind: .LSL, by_register: false, amount: 0 }
+    if i.rd == 15 && !(i.op is .Cmp) {
+        i.pc_writing = true
+        i.branch = true
+        i.indirect = true
+    }
+    i
+}
+
+// Format 6: 01001 Rd imm8 (LDR Rd, [PC, #imm8 << 2]).
+fn fmt6_pc_rel_load(hw: u16, pc: u32) -> Instr {
+    let i = zero_thumb(hw, pc)
+    let rd = field(hw.to_u32(), 10, 8).to_u8()
+    i.op = .Ldr
+    i.rd = rd
+    i.rn = 15
+    i.mem.pre_indexed = true
+    i.mem.add = true
+    i.mem.imm_offset = field(hw.to_u32(), 7, 0) << 2
+    i
+}
+
+// Format 9: 011 B L imm5 Rb Rd (LDR/STR, LDRB/STRB immediate).
+fn fmt9_ldst_imm(hw: u16, pc: u32) -> Instr {
+    let i = zero_thumb(hw, pc)
+    let b = bit_at(hw.to_u32(), 12)
+    let l = bit_at(hw.to_u32(), 11)
+    let imm5 = field(hw.to_u32(), 10, 6)
+    let rb = field(hw.to_u32(), 5, 3).to_u8()
+    let rd = field(hw.to_u32(), 2, 0).to_u8()
+    if l {
+        i.op = if b { .Ldrb } else { .Ldr }
+    } else {
+        i.op = if b { .Strb } else { .Str }
+    }
+    i.rd = rd
+    i.rn = rb
+    i.mem.pre_indexed = true
+    i.mem.add = true
+    i.mem.imm_offset = if b { imm5 } else { imm5 << 2 }
+    i
+}
+
+// Format 7: 0101 LB 0 Ro Rb Rd (register offset).
+fn fmt7_ldst_reg(hw: u16, pc: u32) -> Instr {
+    let i = zero_thumb(hw, pc)
+    let l = bit_at(hw.to_u32(), 11)
+    let b = bit_at(hw.to_u32(), 10)
+    let ro = field(hw.to_u32(), 8, 6).to_u8()
+    let rb = field(hw.to_u32(), 5, 3).to_u8()
+    let rd = field(hw.to_u32(), 2, 0).to_u8()
+    if l {
+        i.op = if b { .Ldrb } else { .Ldr }
+    } else {
+        i.op = if b { .Strb } else { .Str }
+    }
+    i.rd = rd
+    i.rn = rb
+    i.mem.pre_indexed = true
+    i.mem.add = true
+    i.mem.byte_access = b
+    i.mem.by_register = true
+    i.mem.reg_rm = ro
+    i.mem.reg_kind = .LSL
+    i.mem.reg_amount = 0
+    i
+}
+
+// Format 8: 0101 HS 1 Ro Rb Rd (sign/halfword register offset).
+fn fmt8_ldst_sext_reg(hw: u16, pc: u32) -> Instr {
+    let i = zero_thumb(hw, pc)
+    let h = bit_at(hw.to_u32(), 11)
+    let s = bit_at(hw.to_u32(), 10)
+    let ro = field(hw.to_u32(), 8, 6).to_u8()
+    let rb = field(hw.to_u32(), 5, 3).to_u8()
+    let rd = field(hw.to_u32(), 2, 0).to_u8()
+    if !s && !h {
+        i.op = .Strh
+    } else if !s && h {
+        i.op = .Ldrh
+    } else if s && !h {
+        i.op = .Ldrsb
+    } else {
+        i.op = .Ldrsh
+    }
+    i.rd = rd
+    i.rn = rb
+    i.mem.pre_indexed = true
+    i.mem.add = true
+    i.mem.by_register = true
+    i.mem.reg_rm = ro
+    i.mem.reg_kind = .LSL
+    i.mem.reg_amount = 0
+    i
+}
+
+// Format 10: 1000 L imm5 Rb Rd (LDRH/STRH immediate, scaled by 2).
+fn fmt10_ldst_halfword_imm(hw: u16, pc: u32) -> Instr {
+    let i = zero_thumb(hw, pc)
+    let l = bit_at(hw.to_u32(), 11)
+    i.op = if l { .Ldrh } else { .Strh }
+    i.rd = field(hw.to_u32(), 2, 0).to_u8()
+    i.rn = field(hw.to_u32(), 5, 3).to_u8()
+    i.mem.pre_indexed = true
+    i.mem.add = true
+    i.mem.imm_offset = field(hw.to_u32(), 10, 6) << 1
+    i
+}
+
+// Format 11: 1001 L Rd imm8 (SP-relative LDR/STR, imm8 << 2).
+fn fmt11_sp_rel(hw: u16, pc: u32) -> Instr {
+    let i = zero_thumb(hw, pc)
+    let l = bit_at(hw.to_u32(), 11)
+    i.op = if l { .Ldr } else { .Str }
+    i.rd = field(hw.to_u32(), 10, 8).to_u8()
+    i.rn = 13
+    i.mem.pre_indexed = true
+    i.mem.add = true
+    i.mem.imm_offset = field(hw.to_u32(), 7, 0) << 2
+    i
+}
+
+// Format 12: 1010 SP Rd imm8 (ADD Rd, PC|SP, #imm8 << 2).
+fn fmt12_load_address(hw: u16, pc: u32) -> Instr {
+    let i = zero_thumb(hw, pc)
+    let sp = bit_at(hw.to_u32(), 11)
+    i.op = .Add
+    i.rd = field(hw.to_u32(), 10, 8).to_u8()
+    i.rn = if sp { 13 } else { 15 }
+    i.op2 = .Imm { value: field(hw.to_u32(), 7, 0) << 2, carry: .Unchanged }
+    i
+}
+
+// Format 13: 1011 0000 S imm7 (ADD/SUB SP, #imm7 << 2).
+fn fmt13_add_sub_sp(hw: u16, pc: u32) -> Instr {
+    let i = zero_thumb(hw, pc)
+    let sub = bit_at(hw.to_u32(), 7)
+    i.op = if sub { .Sub } else { .Add }
+    i.rd = 13
+    i.rn = 13
+    i.op2 = .Imm { value: field(hw.to_u32(), 6, 0) << 2, carry: .Unchanged }
+    i
+}
+
+// Format 14: 1011 L 10 R reglist (PUSH/POP).
+fn fmt14_pushpop(hw: u16, pc: u32) -> Instr {
+    let i = zero_thumb(hw, pc)
+    let load = bit_at(hw.to_u32(), 11)
+    let r = bit_at(hw.to_u32(), 8)
+    let list = field(hw.to_u32(), 7, 0).to_u16()
+    if r {
+        i.block.list = list | (if load { 0x8000 } else { 0x4000 })
+    } else {
+        i.block.list = list
+    }
+    i.op = if load { .Ldm } else { .Stm }
+    i.rn = 13
+    i.block.pre_indexed = !load
+    i.block.add = load
+    i.block.writeback = true
+    i.block.load = load
+    if load && r {
+        i.pc_writing = true
+        i.branch = true
+        i.indirect = true
+        i.ret = true
+    }
+    i
+}
+
+// Format 15: 1100 L Rb reglist (LDMIA/STMIA).
+fn fmt15_multi_ldst(hw: u16, pc: u32) -> Instr {
+    let i = zero_thumb(hw, pc)
+    let load = bit_at(hw.to_u32(), 11)
+    i.op = if load { .Ldm } else { .Stm }
+    i.rn = field(hw.to_u32(), 10, 8).to_u8()
+    i.block.pre_indexed = false
+    i.block.add = true
+    i.block.writeback = true
+    i.block.load = load
+    i.block.list = field(hw.to_u32(), 7, 0).to_u16()
+    i
+}
+
+// Format 16/17: 1101 cond imm8 (Bcc), cond = 1111 is SWI.
+fn fmt16_cond_branch(hw: u16, pc: u32) -> Instr {
+    let i = zero_thumb(hw, pc)
+    let c = field(hw.to_u32(), 11, 8)
+    if c == 15 {
+        i.op = .Swi
+        i.imm = field(hw.to_u32(), 7, 0)
+        return i
+    }
+    i.cond = cond_of(c)
+    i.op = .B
+    let off = sign_extend(field(hw.to_u32(), 7, 0) << 1, 9)
+    i.target = ((pc.to_u64() + 4 + off.to_u64()) & 0xFFFFFFFF).to_u32()
+    i.branch = true
+    i
+}
+
+// Format 18: 11100 imm11 (unconditional branch).
+fn fmt18_uncond_branch(hw: u16, pc: u32) -> Instr {
+    let i = zero_thumb(hw, pc)
+    let off = sign_extend(field(hw.to_u32(), 10, 0) << 1, 12)
+    i.op = .B
+    i.target = ((pc.to_u64() + 4 + off.to_u64()) & 0xFFFFFFFF).to_u32()
+    i.branch = true
+    i
+}
+
+// Format 19: 1111 H imm11 (the two halves of BL).
+fn fmt19_long_branch(hw: u16, pc: u32) -> Instr {
+    let i = zero_thumb(hw, pc)
+    let h_high = !bit_at(hw.to_u32(), 11)
+    let imm11 = field(hw.to_u32(), 10, 0)
+    i.call = true
+    i.branch = true
+    if h_high {
+        i.op = .BlPrefix
+        let off = sign_extend(imm11, 11)
+        i.target = ((pc.to_u64() + 4 + (off.to_u64() << 12)) & 0xFFFFFFFF).to_u32()
+    } else {
+        i.op = .BlSuffix
+        i.imm = imm11 << 1
+    }
+    i
+}
+
+// Decode one THUMB halfword at `pc` (the halfword's own address).
+pub fn decode_thumb(hw: u16, pc: u32) -> Instr {
+    let top3 = hw >> 13
+    if top3 == 0b000 {
+        if field(hw.to_u32(), 12, 11) == 0b11 {
+            return fmt2_add_sub(hw, pc)
+        }
+        return fmt1_shift_imm(hw, pc)
+    }
+    if top3 == 0b001 {
+        return fmt3_alu_imm(hw, pc)
+    }
+    if top3 == 0b010 {
+        if field(hw.to_u32(), 12, 10) == 0b000 {
+            return fmt4_alu_reg(hw, pc)
+        }
+        if field(hw.to_u32(), 12, 10) == 0b001 {
+            return fmt5_hi_reg(hw, pc)
+        }
+        if field(hw.to_u32(), 12, 11) == 0b01 {
+            return fmt6_pc_rel_load(hw, pc)
+        }
+        if bit_at(hw.to_u32(), 12) {
+            if bit_at(hw.to_u32(), 9) {
+                return fmt8_ldst_sext_reg(hw, pc)
+            }
+            return fmt7_ldst_reg(hw, pc)
+        }
+        return thumb_undefined(hw, pc)
+    }
+    if top3 == 0b011 {
+        return fmt9_ldst_imm(hw, pc)
+    }
+    if top3 == 0b100 {
+        if !bit_at(hw.to_u32(), 12) {
+            return fmt10_ldst_halfword_imm(hw, pc)
+        }
+        return fmt11_sp_rel(hw, pc)
+    }
+    if top3 == 0b101 {
+        if !bit_at(hw.to_u32(), 12) {
+            return fmt12_load_address(hw, pc)
+        }
+        let b12_9 = field(hw.to_u32(), 12, 9)
+        if b12_9 == 0b1010 || b12_9 == 0b1110 {
+            return fmt14_pushpop(hw, pc)
+        }
+        if field(hw.to_u32(), 12, 8) == 0b10000 {
+            return fmt13_add_sub_sp(hw, pc)
+        }
+        return thumb_undefined(hw, pc)
+    }
+    if top3 == 0b110 {
+        if bit_at(hw.to_u32(), 12) {
+            return fmt16_cond_branch(hw, pc)
+        }
+        return fmt15_multi_ldst(hw, pc)
+    }
+    let b12_11 = field(hw.to_u32(), 12, 11)
+    if b12_11 == 0b00 {
+        return fmt18_uncond_branch(hw, pc)
+    }
+    if b12_11 == 0b01 {
+        return thumb_undefined(hw, pc)   // BLX: ARMv5+
+    }
+    fmt19_long_branch(hw, pc)
+}

@@ -1,0 +1,97 @@
+namespace mf.core
+
+// Parity tests for gba_memory.blood against gbarecomp/src/gba/gba_memory.h.
+
+test "gba map: classify every mem_region and its boundaries" {
+    assert classify(0x00000000) is .Bios
+    assert classify(0x00003FFF) is .Bios
+    assert classify(0x00004000) is .OpenBus
+    assert classify(0x01000000) is .OpenBus
+    assert classify(0x02000000) is .Ewram
+    assert classify(0x03000000) is .Iwram
+    assert classify(0x04000000) is .Io
+    assert classify(0x05000000) is .Pal
+    assert classify(0x06000000) is .Vram
+    assert classify(0x07000000) is .Oam
+    assert classify(0x08000000) is .Rom
+    assert classify(0x09FFFFFF) is .Rom
+    assert classify(0x0A000000) is .Rom
+    assert classify(0x0C000000) is .Rom
+    assert classify(0x0DFFFFFF) is .Rom
+    assert classify(0x0E000000) is .Save
+    assert classify(0x0FFFFFFF) is .Save
+    assert classify(0x10000000) is .OpenBus
+    assert classify(0xFFFFFFFF) is .OpenBus
+}
+
+test "gba map: offsets and mirrors match resolve_offset" {
+    assert resolve_offset(0x00000010, .Bios) == 0x10
+    assert resolve_offset(0x02000000, .Ewram) == 0
+    assert resolve_offset(0x0203FFFE, .Ewram) == 0x3FFFE
+    assert resolve_offset(0x02040000, .Ewram) == 0
+    assert resolve_offset(0x02FFFFFF, .Ewram) == 0x3FFFF
+    assert resolve_offset(0x03000000, .Iwram) == 0
+    assert resolve_offset(0x03007FFF, .Iwram) == 0x7FFF
+    assert resolve_offset(0x03008000, .Iwram) == 0
+    assert resolve_offset(0x03FFFFFF, .Iwram) == 0x7FFF
+    assert resolve_offset(0x04000000, .Io) == 0
+    assert resolve_offset(0x040003FF, .Io) == 0x3FF
+    assert resolve_offset(0x05000000, .Pal) == 0
+    assert resolve_offset(0x05000400, .Pal) == 0
+    assert resolve_offset(0x050007FE, .Pal) == 0x3FE
+    assert resolve_offset(0x06000000, .Vram) == 0
+    assert resolve_offset(0x06018000, .Vram) == 0x18000
+    assert resolve_offset(0x06020000, .Vram) == 0
+    assert resolve_offset(0x07000000, .Oam) == 0
+    assert resolve_offset(0x07000400, .Oam) == 0
+    assert resolve_offset(0x08000000, .Rom) == 0
+    assert resolve_offset(0x08FFFFFF, .Rom) == 0xFFFFFF
+    // The waitstate slots mirror the same physical ROM: 0x0A and 0x0C both
+    // clear to offset 0 (0x0A & 0x01 == 0), exactly like the C++ mask.
+    assert resolve_offset(0x0A000000, .Rom) == 0
+    assert resolve_offset(0x0A000010, .Rom) == 0x10
+    assert resolve_offset(0x0C000000, .Rom) == 0
+    assert resolve_offset(0x0C000010, .Rom) == 0x10
+    assert resolve_offset(0x09FFFFFF, .Rom) == 0x01FFFFFF
+    assert resolve_offset(0x0E000000, .Save) == 0
+    assert resolve_offset(0x0E000010, .Save) == 0x10
+    assert resolve_offset(0x0F00FFFF, .Save) == 0x100FFFF
+    assert resolve_offset(0x12345678, .OpenBus) == 0
+}
+
+test "gba map: region_offset combines classify and resolve" {
+    assert region_offset(0x00003FFF) == .Some(0x3FFF)
+    assert region_offset(0x02040010) == .Some(0x10)
+    assert region_offset(0x03008010) == .Some(0x10)
+    assert region_offset(0x05000402) == .Some(0x2)
+    assert region_offset(0x06018000) == .Some(0x18000)
+    assert region_offset(0x07000402) == .Some(0x2)
+    assert region_offset(0x08000010) == .Some(0x10)
+    assert region_offset(0x0E000020) == .Some(0x20)
+    assert region_offset(0x04000000).is_some()
+    assert region_offset(0x00004000).is_none()
+    assert region_offset(0x01000000).is_none()
+    assert region_offset(0xFFFFFFFF).is_none()
+}
+
+test "gba map: mem_region sizes and names" {
+    assert region_size(.Bios) == 16 * 1024
+    assert region_size(.Ewram) == 256 * 1024
+    assert region_size(.Iwram) == 32 * 1024
+    assert region_size(.Io) == 0x400
+    assert region_size(.Pal) == 1024
+    assert region_size(.Vram) == 96 * 1024
+    assert region_size(.Oam) == 1024
+    assert region_size(.Rom) == 32 * 1024 * 1024
+    assert region_size(.Save) == 128 * 1024
+    assert region_name(.Bios) == "BIOS"
+    assert region_name(.Ewram) == "EWRAM"
+    assert region_name(.Iwram) == "IWRAM"
+    assert region_name(.Io) == "IO"
+    assert region_name(.Pal) == "PAL"
+    assert region_name(.Vram) == "VRAM"
+    assert region_name(.Oam) == "OAM"
+    assert region_name(.Rom) == "ROM"
+    assert region_name(.Save) == "SAVE"
+    assert region_name(.OpenBus) == "open bus"
+}

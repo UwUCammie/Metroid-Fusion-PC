@@ -31,3 +31,7 @@ __pycache__/
 
 # Local custom Samus skin
 /samus.mfs
+
+# Blood rewrite workspace (compiler state and local builds)
+blood/.blood/
+blood/**/*.exe

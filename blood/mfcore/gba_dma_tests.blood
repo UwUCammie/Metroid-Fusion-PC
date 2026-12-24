@@ -1,0 +1,213 @@
+namespace mf.core
+
+// Tests for gba_dma.blood against GbaIo's DMA path, running on the Blood bus.
+
+fn dma_rom() -> Vec<u8> {
+    let rom = Vec.new<u8>()
+    for i in 0..0x400 {
+        rom.push((i & 255).to_u8())
+    }
+    rom
+}
+
+fn dma_bios() -> Vec<u8> {
+    let bios = Vec.new<u8>()
+    for _ in 0..BIOS_SIZE {
+        bios.push(0)
+    }
+    bios
+}
+
+fn dma_bus() -> Bus {
+    let bios = dma_bios()
+    let rom = dma_rom()
+    Bus.new(bios.view_of(), rom.view_of(), 32 * 1024)
+}
+
+test "dma: registers read back and channels are independent" {
+    let d = Dma.new()
+    let bus = dma_bus()
+    d.write16(mut bus, 0xB0, 0x2000)
+    d.write16(mut bus, 0xB2, 0x0200)
+    d.write16(mut bus, 0xB4, 0x1000)
+    d.write16(mut bus, 0xB6, 0x0200)
+    d.write16(mut bus, 0xB8, 0x0010)
+    assert d.source(0) == 0x02002000
+    assert d.dest(0) == 0x02001000
+    assert d.count(0) == 0x0010
+    assert d.read16(0xB8) == 0x0010
+    d.write16(mut bus, 0xBC, 0x3000)
+    assert d.source(1) == 0x00003000
+    assert d.source(0) == 0x02002000
+}
+
+test "dma: immediate halfword copy moves the data" {
+    let bus = dma_bus()
+    let d = Dma.new()
+    bus.write16(0x02000000, 0x1234)
+    bus.write16(0x02000002, 0x5678)
+    bus.write16(0x02000004, 0x9ABC)
+    d.write16(mut bus, 0xB0, 0x0000)
+    d.write16(mut bus, 0xB2, 0x0200)
+    d.write16(mut bus, 0xB4, 0x1000)
+    d.write16(mut bus, 0xB6, 0x0200)
+    d.write16(mut bus, 0xB8, 3)
+    d.write16(mut bus, 0xBA, 0x8000)   // enable, immediate, 16-bit
+    assert bus.read16(0x02001000) == 0x1234
+    assert bus.read16(0x02001002) == 0x5678
+    assert bus.read16(0x02001004) == 0x9ABC
+    assert d.runs(0) == 1
+    assert d.words(0) == 3
+    assert (d.control(0) & 0x8000) == 0   // enable cleared without repeat
+}
+
+test "dma: immediate word copy from ROM with alignment" {
+    let bus = dma_bus()
+    let d = Dma.new()
+    d.write16(mut bus, 0xB0, 0x0001)   // odd source: masked by the 32-bit align
+    d.write16(mut bus, 0xB2, 0x0800)
+    d.write16(mut bus, 0xB4, 0x0000)
+    d.write16(mut bus, 0xB6, 0x0200)
+    d.write16(mut bus, 0xB8, 2)
+    d.write16(mut bus, 0xBA, 0x8400)   // enable, 32-bit
+    assert bus.read32(0x02000000) == 0x03020100
+    assert bus.read32(0x02000004) == 0x07060504
+    assert d.words(0) == 2
+}
+
+test "dma: fixed and decrementing addresses" {
+    let bus = dma_bus()
+    let d = Dma.new()
+    // Source fixed, dest incrementing: the same halfword everywhere.
+    bus.write16(0x02000000, 0xAAAA)
+    d.write16(mut bus, 0xB0, 0x0000)
+    d.write16(mut bus, 0xB2, 0x0200)
+    d.write16(mut bus, 0xB4, 0x1000)
+    d.write16(mut bus, 0xB6, 0x0200)
+    d.write16(mut bus, 0xB8, 3)
+    d.write16(mut bus, 0xBA, 0x8100)   // src fixed (bit 8), dest inc
+    assert bus.read16(0x02001000) == 0xAAAA
+    assert bus.read16(0x02001002) == 0xAAAA
+    assert bus.read16(0x02001004) == 0xAAAA
+
+    // Dest decrementing from 0x02001006.
+    let bus2 = dma_bus()
+    let d2 = Dma.new()
+    bus2.write16(0x02000000, 0x1111)
+    bus2.write16(0x02000002, 0x2222)
+    d2.write16(mut bus2, 0xB0, 0x0000)
+    d2.write16(mut bus2, 0xB2, 0x0200)
+    d2.write16(mut bus2, 0xB4, 0x1006)
+    d2.write16(mut bus2, 0xB6, 0x0200)
+    d2.write16(mut bus2, 0xB8, 2)
+    d2.write16(mut bus2, 0xBA, 0x8020)   // dest dec (bits 5-6 = 1)
+    assert bus2.read16(0x02001006) == 0x1111
+    assert bus2.read16(0x02001004) == 0x2222
+}
+
+test "dma: zero count means the channel maximum" {
+    let bus = dma_bus()
+    let d = Dma.new()
+    d.write16(mut bus, 0xB8, 0)
+    d.write16(mut bus, 0xB0, 0x0000)
+    d.write16(mut bus, 0xB2, 0x0200)
+    d.write16(mut bus, 0xB4, 0x0000)
+    d.write16(mut bus, 0xB6, 0x0300)
+    d.write16(mut bus, 0xBA, 0x8000)
+    assert d.words(0) == 0x4000
+}
+
+test "dma: completion IRQ follows bit 14" {
+    let bus = dma_bus()
+    let d = Dma.new()
+    d.write16(mut bus, 0xB0, 0x0000)
+    d.write16(mut bus, 0xB2, 0x0200)
+    d.write16(mut bus, 0xB4, 0x1000)
+    d.write16(mut bus, 0xB6, 0x0200)
+    d.write16(mut bus, 0xB8, 1)
+    d.write16(mut bus, 0xBA, 0xC000)   // enable + IRQ
+    assert d.has_irq()
+    assert d.take_irq() == 0x0100      // DMA0 = bit 8
+    assert !d.has_irq()
+    let quiet = Dma.new()
+    quiet.write16(mut bus, 0xB0, 0x0000)
+    quiet.write16(mut bus, 0xB2, 0x0200)
+    quiet.write16(mut bus, 0xB4, 0x1000)
+    quiet.write16(mut bus, 0xB6, 0x0200)
+    quiet.write16(mut bus, 0xB8, 1)
+    quiet.write16(mut bus, 0xBA, 0x8000)
+    assert !quiet.has_irq()
+}
+
+test "dma: timed VBlank transfers walk the running addresses" {
+    let bus = dma_bus()
+    let d = Dma.new()
+    bus.write16(0x02000000, 0x0101)
+    bus.write16(0x02000002, 0x0202)
+    d.write16(mut bus, 0xB0, 0x0000)
+    d.write16(mut bus, 0xB2, 0x0200)
+    d.write16(mut bus, 0xB4, 0x1000)
+    d.write16(mut bus, 0xB6, 0x0200)
+    d.write16(mut bus, 0xB8, 1)
+    d.write16(mut bus, 0xBA, 0x9000)   // enable, VBlank, no repeat
+    assert bus.read16(0x02001000) == 0   // not immediate
+    d.run_timed(mut bus, 1)
+    assert bus.read16(0x02001000) == 0x0101
+    assert (d.control(0) & 0x8000) == 0
+    d.run_timed(mut bus, 1)
+    assert bus.read16(0x02001002) == 0     // disabled: nothing more
+}
+
+test "dma: repeat re-arms, dest-reload restarts the destination" {
+    let bus = dma_bus()
+    let d = Dma.new()
+    bus.write16(0x02000000, 0xAAAA)
+    bus.write16(0x02000002, 0xBBBB)
+    bus.write16(0x02000004, 0xCCCC)
+    bus.write16(0x02000006, 0xDDDD)
+    d.write16(mut bus, 0xB0, 0x0000)
+    d.write16(mut bus, 0xB2, 0x0200)
+    d.write16(mut bus, 0xB4, 0x1000)
+    d.write16(mut bus, 0xB6, 0x0200)
+    d.write16(mut bus, 0xB8, 2)
+    d.write16(mut bus, 0xBA, 0x9260)   // enable, VBlank, repeat, dest inc+reload (3<<5)
+    d.run_timed(mut bus, 1)
+    assert bus.read16(0x02001000) == 0xAAAA
+    assert bus.read16(0x02001002) == 0xBBBB
+    assert (d.control(0) & 0x8000) != 0
+    // The source keeps walking, so the reloaded destination receives the next
+    // two source halfwords: the destination restarted, the source did not.
+    d.run_timed(mut bus, 1)
+    assert bus.read16(0x02001000) == 0xCCCC
+    assert bus.read16(0x02001002) == 0xDDDD
+    assert d.runs(0) == 2
+}
+
+test "dma: sound FIFO bursts are four words to a fixed address" {
+    let bus = dma_bus()
+    let d = Dma.new()
+    d.write16(mut bus, 0xBC, 0x0000)
+    d.write16(mut bus, 0xBE, 0x0200)
+    d.write16(mut bus, 0xC0, 0xA0)
+    d.write16(mut bus, 0xC2, 0x0400)
+    d.write16(mut bus, 0xC4, 4)
+    d.write16(mut bus, 0xC6, 0xB400)   // enable, sound FIFO (3), 32-bit
+    d.run_sound_fifo(mut bus, 1)
+    assert d.words(1) == 4
+    assert d.runs(1) == 1
+    // The FIFO destination is an IO register (inert on this bus), so check the
+    // source walked four words and the cost was charged.
+    assert d.steal_cycles() > 0
+}
+
+test "dma: bus cost matches the waitstate table" {
+    assert access_cycles(0x08000000, 2, false) == 5
+    assert access_cycles(0x08000000, 2, true) == 3
+    assert access_cycles(0x08000000, 4, false) == 8
+    assert access_cycles(0x02000000, 4, false) == 6
+    assert access_cycles(0x03000000, 2, false) == 1
+    assert access_cycles(0x05000000, 4, false) == 2
+    assert dma_cost(0x08000000, 0x02000000, false, 1) == 5 + 3 + 2
+    assert dma_cost(0x08000000, 0x02000000, false, 3) == (5 + 2 * 3) + (3 + 2 * 3) + 2
+    assert dma_cost(0x08000000, 0x02000000, true, 1) == 8 + 6 + 2
+}

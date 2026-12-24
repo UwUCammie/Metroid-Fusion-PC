@@ -1,0 +1,545 @@
+namespace mf.core
+
+// Parity tests for arm_misc_exec.blood against the C++ interpreter's multiply,
+// multiply-long, swap and PSR-transfer cases.
+
+fn misc_test_bus() -> Bus {
+    let bios = std.bytes.Bytes.new()
+    let rom = std.bytes.Bytes.new()
+    Bus.new(bios.view_of(), rom.view_of(), 0)
+}
+
+test "misc exec: mul wraps low 32 bits and sets only N and Z" {
+    // muls r0, r1, r2   e0100291
+    let i = decode_arm(0xE0100291, 0x08000000)
+    assert i.op() is .Mul
+    let cpu = Cpu.new()
+    // C and V set beforehand; N and Z clear.
+    cpu.set_cpsr(Cpsr.from_word(0x3000001F))
+    cpu.set_raw_reg(1, 0x80000001)
+    cpu.set_raw_reg(2, 3)
+    // 0x80000001 * 3 = 0x180000003 -> low 32 bits 0x80000003 (N set, Z clear).
+    let extra = exec_multiply(mut cpu, i)
+    assert extra == 1
+    assert cpu.raw_reg(0) == 0x80000003
+    assert cpu.cpsr().word() == 0xB000001F
+    assert cpu.cpsr().n() && !cpu.cpsr().z() && cpu.cpsr().c() && cpu.cpsr().v()
+
+    // 0x40000000 * 4 = 0x100000000 -> low 32 bits 0 (Z set, N clear).
+    cpu.set_cpsr(Cpsr.from_word(0x3000001F))
+    cpu.set_raw_reg(1, 0x40000000)
+    cpu.set_raw_reg(2, 4)
+    exec_multiply(mut cpu, i)
+    assert cpu.raw_reg(0) == 0
+    assert cpu.cpsr().word() == 0x7000001F
+
+    // Non-flag-setting mul leaves the whole CPSR alone.
+    let plain = decode_arm(0xE0000291, 0x08000000)
+    cpu.set_cpsr(Cpsr.from_word(0x0000001F))
+    cpu.set_raw_reg(1, 0xFFFFFFFF)
+    cpu.set_raw_reg(2, 0xFFFFFFFF)
+    let extra_plain = exec_multiply(mut cpu, plain)
+    assert extra_plain == 1
+    assert cpu.raw_reg(0) == 1
+    assert cpu.cpsr().word() == 0x0000001F
+}
+
+test "misc exec: mla adds accumulator and wraps low 32 bits" {
+    // mlas r0, r1, r2, r3   e0303291
+    let i = decode_arm(0xE0303291, 0x08000000)
+    assert i.op() is .Mla
+    assert i.rd() == 0
+    assert i.rm() == 1
+    assert i.rs() == 2
+    assert i.rn() == 3
+    let cpu = Cpu.new()
+    cpu.set_cpsr(Cpsr.from_word(0x3000001F))
+    cpu.set_raw_reg(1, 0xFFFFFFFF)
+    cpu.set_raw_reg(2, 2)
+    cpu.set_raw_reg(3, 0x10)
+    // (2^32 - 1) * 2 + 0x10 = 0x20000000E -> low 32 bits 0x0E.
+    let extra = exec_multiply(mut cpu, i)
+    assert extra == 2
+    assert cpu.raw_reg(0) == 0x0000000E
+    assert cpu.cpsr().word() == 0x3000001F   // N/Z clear, C/V preserved
+
+    // 0x10000 * 0x10000 + 5 = 0x100000005 -> low 32 bits 5.
+    cpu.set_raw_reg(1, 0x00010000)
+    cpu.set_raw_reg(2, 0x00010000)
+    cpu.set_raw_reg(3, 5)
+    exec_multiply(mut cpu, i)
+    assert cpu.raw_reg(0) == 5
+    assert cpu.cpsr().word() == 0x3000001F
+
+    // Negative low word sets N and clears Z.
+    cpu.set_cpsr(Cpsr.from_word(0x3000001F))
+    cpu.set_raw_reg(1, 0x80000000)
+    cpu.set_raw_reg(2, 1)
+    cpu.set_raw_reg(3, 0)
+    exec_multiply(mut cpu, i)
+    assert cpu.raw_reg(0) == 0x80000000
+    assert cpu.cpsr().word() == 0xB000001F
+}
+
+test "misc exec: umull splits 64-bit product into RdLo/RdHi with flags" {
+    // umulls r0, r1, r2, r3   e0910392  (RdLo=r0, RdHi=r1, Rs=r3, Rm=r2)
+    let i = decode_arm(0xE0910392, 0x08000000)
+    assert i.op() is .Umull
+    assert i.rn() == 0 && i.rd() == 1
+    let cpu = Cpu.new()
+    cpu.set_cpsr(Cpsr.from_word(0x3000001F))
+    cpu.set_raw_reg(2, 0xFFFFFFFF)
+    cpu.set_raw_reg(3, 0xFFFFFFFF)
+    // (2^32 - 1)^2 = 0xFFFFFFFE_00000001.
+    let extra = exec_multiply_long(mut cpu, i)
+    assert extra == 5
+    assert cpu.raw_reg(0) == 0x00000001
+    assert cpu.raw_reg(1) == 0xFFFFFFFE
+    assert cpu.cpsr().word() == 0xB000001F   // N from high word, Z clear
+
+    // 0x10000 * 0x10000 = 0x00000001_00000000: non-zero high word, N clear.
+    cpu.set_cpsr(Cpsr.from_word(0x3000001F))
+    cpu.set_raw_reg(2, 0x00010000)
+    cpu.set_raw_reg(3, 0x00010000)
+    exec_multiply_long(mut cpu, i)
+    assert cpu.raw_reg(0) == 0
+    assert cpu.raw_reg(1) == 1
+    assert cpu.cpsr().word() == 0x3000001F
+
+    // Zero product sets Z.
+    cpu.set_cpsr(Cpsr.from_word(0x3000001F))
+    cpu.set_raw_reg(2, 0)
+    cpu.set_raw_reg(3, 0xFFFFFFFF)
+    exec_multiply_long(mut cpu, i)
+    assert cpu.raw_reg(0) == 0
+    assert cpu.raw_reg(1) == 0
+    assert cpu.cpsr().word() == 0x7000001F
+}
+
+test "misc exec: umlal accumulates 64 bits with carry propagation" {
+    // umlals r0, r1, r2, r3   e0b10392
+    let i = decode_arm(0xE0B10392, 0x08000000)
+    assert i.op() is .Umlal
+    let cpu = Cpu.new()
+    cpu.set_cpsr(Cpsr.from_word(0x3000001F))
+    // acc = 0x00000001_FFFFFFFF, prod = 0xFFFFFFFF.
+    cpu.set_raw_reg(0, 0xFFFFFFFF)
+    cpu.set_raw_reg(1, 0x00000001)
+    cpu.set_raw_reg(2, 0xFFFFFFFF)
+    cpu.set_raw_reg(3, 1)
+    // sum = 0x00000002_FFFFFFFE.
+    let extra = exec_multiply_long(mut cpu, i)
+    assert extra == 3
+    assert cpu.raw_reg(0) == 0xFFFFFFFE
+    assert cpu.raw_reg(1) == 0x00000002
+    assert cpu.cpsr().word() == 0x3000001F
+
+    // Full 64-bit wrap to zero: 0xFFFFFFFF_FFFFFFFF + 1 = 0 (mod 2^64).
+    cpu.set_cpsr(Cpsr.from_word(0x3000001F))
+    cpu.set_raw_reg(0, 0xFFFFFFFF)
+    cpu.set_raw_reg(1, 0xFFFFFFFF)
+    cpu.set_raw_reg(2, 1)
+    cpu.set_raw_reg(3, 1)
+    exec_multiply_long(mut cpu, i)
+    assert cpu.raw_reg(0) == 0
+    assert cpu.raw_reg(1) == 0
+    assert cpu.cpsr().word() == 0x7000001F   // Z set, N clear
+
+    // Overflow of the high word keeps only the low 64 bits.
+    cpu.set_cpsr(Cpsr.from_word(0x3000001F))
+    cpu.set_raw_reg(0, 0)
+    cpu.set_raw_reg(1, 0xFFFFFFFF)
+    cpu.set_raw_reg(2, 0x00010000)
+    cpu.set_raw_reg(3, 0x00010000)   // prod = 0x1_00000000
+    exec_multiply_long(mut cpu, i)
+    assert cpu.raw_reg(0) == 0
+    assert cpu.raw_reg(1) == 0
+    assert cpu.cpsr().word() == 0x7000001F
+}
+
+test "misc exec: smull produces signed negative 64-bit products" {
+    // smulls r0, r1, r2, r3   e0d10392
+    let i = decode_arm(0xE0D10392, 0x08000000)
+    assert i.op() is .Smull
+    let cpu = Cpu.new()
+    cpu.set_cpsr(Cpsr.from_word(0x3000001F))
+    cpu.set_raw_reg(2, 0xFFFFFFFE)   // -2
+    cpu.set_raw_reg(3, 3)
+    // -2 * 3 = -6 = 0xFFFFFFFF_FFFFFFFA.
+    let extra = exec_multiply_long(mut cpu, i)
+    assert extra == 2
+    assert cpu.raw_reg(0) == 0xFFFFFFFA
+    assert cpu.raw_reg(1) == 0xFFFFFFFF
+    assert cpu.cpsr().word() == 0xB000001F   // N set (bit 63), Z clear
+
+    // (-2^31) * (-2^31) = 2^62 = 0x40000000_00000000.
+    cpu.set_cpsr(Cpsr.from_word(0x3000001F))
+    cpu.set_raw_reg(2, 0x80000000)
+    cpu.set_raw_reg(3, 0x80000000)
+    exec_multiply_long(mut cpu, i)
+    assert cpu.raw_reg(0) == 0
+    assert cpu.raw_reg(1) == 0x40000000
+    assert cpu.cpsr().word() == 0x3000001F
+
+    // -1 * 1 = -1.
+    cpu.set_raw_reg(2, 0xFFFFFFFF)
+    cpu.set_raw_reg(3, 1)
+    exec_multiply_long(mut cpu, i)
+    assert cpu.raw_reg(0) == 0xFFFFFFFF
+    assert cpu.raw_reg(1) == 0xFFFFFFFF
+
+    // 0 multiplication with a negative operand is still zero.
+    cpu.set_cpsr(Cpsr.from_word(0x3000001F))
+    cpu.set_raw_reg(2, 0x80000000)
+    cpu.set_raw_reg(3, 0)
+    exec_multiply_long(mut cpu, i)
+    assert cpu.raw_reg(0) == 0
+    assert cpu.raw_reg(1) == 0
+    assert cpu.cpsr().word() == 0x7000001F
+}
+
+test "misc exec: smlal accumulates signed products mod 2^64" {
+    // smlals r0, r1, r2, r3   e0f10392
+    let i = decode_arm(0xE0F10392, 0x08000000)
+    assert i.op() is .Smlal
+    let cpu = Cpu.new()
+    cpu.set_cpsr(Cpsr.from_word(0x3000001F))
+    // acc = 5, prod = -1 * 5 = -5 -> sum = 0.
+    cpu.set_raw_reg(0, 5)
+    cpu.set_raw_reg(1, 0)
+    cpu.set_raw_reg(2, 0xFFFFFFFF)
+    cpu.set_raw_reg(3, 5)
+    let extra = exec_multiply_long(mut cpu, i)
+    assert extra == 3
+    assert cpu.raw_reg(0) == 0
+    assert cpu.raw_reg(1) == 0
+    assert cpu.cpsr().word() == 0x7000001F
+
+    // acc = 0x1_00000000, prod = -2 * 4 = -8 -> 0x00000000_FFFFFFF8.
+    cpu.set_cpsr(Cpsr.from_word(0x3000001F))
+    cpu.set_raw_reg(0, 0)
+    cpu.set_raw_reg(1, 1)
+    cpu.set_raw_reg(2, 0xFFFFFFFE)
+    cpu.set_raw_reg(3, 4)
+    exec_multiply_long(mut cpu, i)
+    assert cpu.raw_reg(0) == 0xFFFFFFF8
+    assert cpu.raw_reg(1) == 0
+    assert cpu.cpsr().word() == 0x3000001F
+
+    // Negative sum sets N: -1 * 1 + 0 = 0xFFFFFFFF_FFFFFFFF.
+    cpu.set_cpsr(Cpsr.from_word(0x3000001F))
+    cpu.set_raw_reg(0, 0)
+    cpu.set_raw_reg(1, 0)
+    cpu.set_raw_reg(2, 0xFFFFFFFF)
+    cpu.set_raw_reg(3, 1)
+    exec_multiply_long(mut cpu, i)
+    assert cpu.raw_reg(0) == 0xFFFFFFFF
+    assert cpu.raw_reg(1) == 0xFFFFFFFF
+    assert cpu.cpsr().word() == 0xB000001F
+}
+
+test "misc exec: multiply wait cycles for representative operands" {
+    // mul r0, r1, r2   e0000291: wait operand is Rs (r2) in ARM state.
+    let mul = decode_arm(0xE0000291, 0x08000000)
+    let cpu = Cpu.new()
+    cpu.set_raw_reg(1, 3)
+    cpu.set_raw_reg(2, 0x000000FF)
+    assert exec_multiply(mut cpu, mul) == 1
+    cpu.set_raw_reg(2, 0xFFFFFF00)
+    assert exec_multiply(mut cpu, mul) == 1
+    cpu.set_raw_reg(2, 0x0000FFFF)
+    assert exec_multiply(mut cpu, mul) == 2
+    cpu.set_raw_reg(2, 0x00FFFFFF)
+    assert exec_multiply(mut cpu, mul) == 3
+    cpu.set_raw_reg(2, 0x12345678)
+    assert exec_multiply(mut cpu, mul) == 4
+
+    // mla r0, r1, r2, r3   e0203291: wait operand is Rs (r2), extra 1.
+    let mla = decode_arm(0xE0203291, 0x08000000)
+    cpu.set_raw_reg(2, 0)
+    assert exec_multiply(mut cpu, mla) == 2
+    cpu.set_raw_reg(2, 0x0000FFFF)
+    assert exec_multiply(mut cpu, mla) == 3
+    cpu.set_raw_reg(2, 0x12345678)
+    assert exec_multiply(mut cpu, mla) == 5
+
+    // umull r0, r1, r2, r3   e0810392: unsigned wait on r3, extra 1.
+    let umull = decode_arm(0xE0810392, 0x08000000)
+    cpu.set_raw_reg(3, 0)
+    assert exec_multiply_long(mut cpu, umull) == 2
+    cpu.set_raw_reg(3, 0x000000FF)
+    assert exec_multiply_long(mut cpu, umull) == 2
+    cpu.set_raw_reg(3, 0x0000FFFF)
+    assert exec_multiply_long(mut cpu, umull) == 3
+    cpu.set_raw_reg(3, 0x00FFFFFF)
+    assert exec_multiply_long(mut cpu, umull) == 4
+    cpu.set_raw_reg(3, 0xFF000000)
+    assert exec_multiply_long(mut cpu, umull) == 5
+
+    // umlal (e0a10392): unsigned wait on r3, extra 2.
+    let umlal = decode_arm(0xE0A10392, 0x08000000)
+    cpu.set_raw_reg(3, 0)
+    assert exec_multiply_long(mut cpu, umlal) == 3
+    cpu.set_raw_reg(3, 0x00FFFFFF)
+    assert exec_multiply_long(mut cpu, umlal) == 5
+
+    // smull (e0c10392): signed wait on r3, extra 1 (leading ones terminate).
+    let smull = decode_arm(0xE0C10392, 0x08000000)
+    cpu.set_raw_reg(3, 0x00000000)
+    assert exec_multiply_long(mut cpu, smull) == 2
+    cpu.set_raw_reg(3, 0xFFFFFFFF)
+    assert exec_multiply_long(mut cpu, smull) == 2
+    cpu.set_raw_reg(3, 0xFFFFFFFE)
+    assert exec_multiply_long(mut cpu, smull) == 2
+    cpu.set_raw_reg(3, 0xFFFF00FF)
+    assert exec_multiply_long(mut cpu, smull) == 3
+    cpu.set_raw_reg(3, 0xFF0000FF)
+    assert exec_multiply_long(mut cpu, smull) == 4
+    cpu.set_raw_reg(3, 0x7F0000FF)
+    assert exec_multiply_long(mut cpu, smull) == 5
+
+    // smlal (e0e10392): signed wait on r3, extra 2.
+    let smlal = decode_arm(0xE0E10392, 0x08000000)
+    cpu.set_raw_reg(3, 0xFFFFFFFF)
+    assert exec_multiply_long(mut cpu, smlal) == 3
+    cpu.set_raw_reg(3, 0x12345678)
+    assert exec_multiply_long(mut cpu, smlal) == 6
+}
+
+test "misc exec: swp swaps a word and rotates misaligned reads" {
+    let bus = misc_test_bus()
+    // swp r0, r1, [r2]   e1020091
+    let i = decode_arm(0xE1020091, 0x08000000)
+    assert i.op() is .Swp
+    assert i.rd() == 0 && i.rm() == 1 && i.rn() == 2
+    let cpu = Cpu.new()
+    bus.write32(0x02000100, 0x11223344)
+    cpu.set_raw_reg(2, 0x02000100)
+    cpu.set_raw_reg(1, 0xAABBCCDD)
+    exec_swap(mut cpu, mut bus, i)
+    assert cpu.raw_reg(0) == 0x11223344
+    assert bus.read32(0x02000100) == 0xAABBCCDD
+
+    // addr & 3 == 1: loaded word rotates right by 8 bits.
+    bus.write32(0x02000104, 0x11223344)
+    cpu.set_raw_reg(2, 0x02000105)
+    cpu.set_raw_reg(1, 0x55667788)
+    exec_swap(mut cpu, mut bus, i)
+    assert cpu.raw_reg(0) == 0x44112233
+    assert bus.read32(0x02000104) == 0x55667788
+
+    // addr & 3 == 2: rotate right by 16 bits.
+    bus.write32(0x02000108, 0x8899AABB)
+    cpu.set_raw_reg(2, 0x0200010A)
+    cpu.set_raw_reg(1, 0x11121314)
+    exec_swap(mut cpu, mut bus, i)
+    assert cpu.raw_reg(0) == 0xAABB8899
+    assert bus.read32(0x02000108) == 0x11121314
+
+    // addr & 3 == 3: rotate right by 24 bits (= rotate left 8).
+    bus.write32(0x0200010C, 0xDEADBEEF)
+    cpu.set_raw_reg(2, 0x0200010F)
+    cpu.set_raw_reg(7, 0xF00DF00D)
+    // swp r7, r7, [r2]: Rd == Rm; reads the old word, stores the new value.
+    let i7 = decode_arm(0xE1027097, 0x08000000)
+    exec_swap(mut cpu, mut bus, i7)
+    assert cpu.raw_reg(7) == 0xADBEEFDE
+    assert bus.read32(0x0200010C) == 0xF00DF00D
+}
+
+test "misc exec: swpb exchanges the low byte at the address" {
+    let bus = misc_test_bus()
+    // swpb r0, r1, [r2]   e1420091
+    let i = decode_arm(0xE1420091, 0x08000000)
+    assert i.op() is .Swpb
+    let cpu = Cpu.new()
+    bus.write32(0x02000200, 0x44332211)
+    cpu.set_raw_reg(2, 0x02000201)
+    cpu.set_raw_reg(1, 0x123456AB)
+    exec_swap(mut cpu, mut bus, i)
+    assert cpu.raw_reg(0) == 0x22
+    assert bus.read32(0x02000200) == 0x4433AB11
+    assert bus.read8(0x02000201) == 0xAB
+}
+
+test "misc exec: mrs reads the CPSR word" {
+    // mrs r0, cpsr   e10f0000
+    let i = decode_arm(0xE10F0000, 0x08000000)
+    assert i.op() is .Mrs
+    let cpu = Cpu.new()
+    // N + I + Supervisor mode (0x13).
+    cpu.set_cpsr(Cpsr.from_word(0x80000093))
+    cpu.set_raw_reg(0, 0xDEADBEEF)
+    exec_mrs(mut cpu, i)
+    assert cpu.raw_reg(0) == 0x80000093
+
+    // C + T + System mode (0x1F), destination r5.
+    let i5 = decode_arm(0xE10F5000, 0x08000000)
+    assert i5.rd() == 5
+    cpu.set_cpsr(Cpsr.from_word(0x2000003F))
+    exec_mrs(mut cpu, i5)
+    assert cpu.raw_reg(5) == 0x2000003F
+}
+
+test "misc exec: mrs reads the current mode's banked spsr" {
+    // mrs r1, spsr   e14f1000
+    let i = decode_arm(0xE14F1000, 0x08000000)
+    assert i.op() is .Mrs && i.psr().spsr()
+    let cpu = Cpu.new()
+    cpu.set_cpsr(Cpsr.from_word(0x4000001F))   // Z + System
+    cpu.enter_swi(0x08001000)
+    assert cpu.cpsr().mode() == MODE_SUPERVISOR
+    assert cpu.banked_spsr(BANK_SUPERVISOR) == 0x4000001F
+    cpu.set_raw_reg(1, 0xDEADBEEF)
+    exec_mrs(mut cpu, i)
+    assert cpu.raw_reg(1) == 0x4000001F
+    // Reading SPSR does not disturb CPSR or the bank.
+    assert cpu.cpsr().mode() == MODE_SUPERVISOR
+    assert cpu.banked_spsr(BANK_SUPERVISOR) == 0x4000001F
+
+    // In IRQ mode the IRQ bank's SPSR is read.
+    cpu.set_cpsr(Cpsr.from_word(MODE_IRQ.to_u32()))
+    cpu.set_banked_spsr(BANK_IRQ, 0xA000007F)
+    exec_mrs(mut cpu, i)
+    assert cpu.raw_reg(1) == 0xA000007F
+
+    // User/System mode falls back to the User slot (matching the C++ default).
+    cpu.set_cpsr(Cpsr.from_word(MODE_SYSTEM.to_u32()))
+    cpu.set_banked_spsr(BANK_USER, 0x11112222)
+    exec_mrs(mut cpu, i)
+    assert cpu.raw_reg(1) == 0x11112222
+}
+
+test "misc exec: msr flags-only updates flags and leaves control alone" {
+    // msr cpsr_f, r0   e128f000 (mask 8 = flags byte only)
+    let i = decode_arm(0xE128F000, 0x08000000)
+    assert i.op() is .Msr
+    assert i.psr().mask() == 8
+    assert !i.psr().spsr()
+    assert !i.op2().is_imm()
+    let cpu = Cpu.new()
+    cpu.set_cpsr(Cpsr.from_word(0x0000001F))
+    cpu.set_raw_reg(0, 0xF0000000)
+    exec_msr(mut cpu, i)
+    assert cpu.cpsr().word() == 0xF000001F   // mode System unchanged
+
+    cpu.set_raw_reg(0, 0x60000000)   // Z + C only
+    exec_msr(mut cpu, i)
+    assert cpu.cpsr().word() == 0x6000001F
+    assert cpu.cpsr().z() && cpu.cpsr().c() && !cpu.cpsr().n() && !cpu.cpsr().v()
+
+    // Bit 8 of src is outside the flags byte and must not leak into CPSR.
+    cpu.set_raw_reg(0, 0xFFFFFFFF)
+    exec_msr(mut cpu, i)
+    assert cpu.cpsr().word() == 0xF000001F
+
+    // Immediate form: msr cpsr_f, #0xf0000000   e328f4f0
+    let imm = decode_arm(0xE328F4F0, 0x08000000)
+    assert imm.op() is .Msr
+    assert imm.op2().is_imm()
+    assert imm.op2().imm_value() == 0xF0000000
+    cpu.set_cpsr(Cpsr.from_word(0x0000001F))
+    exec_msr(mut cpu, imm)
+    assert cpu.cpsr().word() == 0xF000001F
+}
+
+test "misc exec: msr control byte changes mode and banks r13/r14" {
+    // msr cpsr_fc, r0   e129f000 (mask 9 = control + flags)
+    let i = decode_arm(0xE129F000, 0x08000000)
+    assert i.op() is .Msr
+    assert i.psr().mask() == 9
+    let cpu = Cpu.new()
+    cpu.set_cpsr(Cpsr.from_word(MODE_SYSTEM.to_u32()))
+    cpu.set_raw_reg(13, 0x03007F00)
+    cpu.set_raw_reg(14, 0x11112222)
+    cpu.set_raw_reg(0, 0x40000092)   // Z + I + IRQ mode (0x12)
+    exec_msr(mut cpu, i)
+    assert cpu.cpsr().word() == 0x40000092
+    assert cpu.cpsr().mode() == MODE_IRQ
+    assert cpu.cpsr().z() && cpu.cpsr().i() && !cpu.cpsr().t()
+    assert !cpu.is_thumb()
+    assert cpu.banked_sp(BANK_USER) == 0x03007F00
+    assert cpu.banked_lr(BANK_USER) == 0x11112222
+    assert cpu.raw_reg(13) == 0
+    assert cpu.raw_reg(14) == 0
+
+    // Setting up IRQ R13/R14 then switching back to System restores the
+    // User-bank SP/LR and stores the IRQ ones.
+    cpu.set_raw_reg(13, 0x03001234)
+    cpu.set_raw_reg(14, 0x33334444)
+    cpu.set_raw_reg(0, 0x0000001F)   // System, flags clear
+    exec_msr(mut cpu, i)
+    assert cpu.cpsr().word() == 0x0000001F
+    assert cpu.banked_sp(BANK_IRQ) == 0x03001234
+    assert cpu.banked_lr(BANK_IRQ) == 0x33334444
+    assert cpu.raw_reg(13) == 0x03007F00
+    assert cpu.raw_reg(14) == 0x11112222
+}
+
+test "misc exec: msr cannot change mode in User mode" {
+    // msr cpsr_fc, r0   e129f000
+    let i = decode_arm(0xE129F000, 0x08000000)
+    let cpu = Cpu.new()
+    cpu.set_cpsr(Cpsr.from_word(0x00000010))   // User mode
+    cpu.set_raw_reg(13, 0x03007F00)
+    cpu.set_raw_reg(0, 0x80000013)   // tries to set N and Supervisor mode
+    exec_msr(mut cpu, i)
+    // Only the flags byte is writable: mode stays User, N set.
+    assert cpu.cpsr().word() == 0x80000010
+    assert cpu.cpsr().mode() == MODE_USER
+    assert cpu.raw_reg(13) == 0x03007F00
+}
+
+test "misc exec: msr to FIQ swaps r8-r12 banks" {
+    // msr cpsr_fc, r0   e129f000
+    let i = decode_arm(0xE129F000, 0x08000000)
+    let cpu = Cpu.new()
+    cpu.set_cpsr(Cpsr.from_word(MODE_SYSTEM.to_u32()))
+    cpu.set_raw_reg(13, 0x03007F00)
+    cpu.set_raw_reg(14, 0x11112222)
+    for k in 0..5 {
+        cpu.set_raw_reg(8 + k, (0x180 + k).to_u32())
+        cpu.set_r8_12_fiq(k, (0xF8000001 + k).to_u32())
+    }
+    cpu.set_raw_reg(0, 0x00000011)   // FIQ mode (0x11), flags clear
+    exec_msr(mut cpu, i)
+    assert cpu.cpsr().mode() == MODE_FIQ
+    assert cpu.banked_sp(BANK_USER) == 0x03007F00
+    assert cpu.banked_lr(BANK_USER) == 0x11112222
+    // FIQ's banked SP/LR (initially zero) become active.
+    assert cpu.raw_reg(13) == 0
+    assert cpu.raw_reg(14) == 0
+    // Live R8-R12 saved to the user bank, FIQ's R8-R12 loaded.
+    for k in 0..5 {
+        assert cpu.raw_reg(8 + k) == (0xF8000001 + k).to_u32()
+        assert cpu.r8_12_user(k) == (0x180 + k).to_u32()
+    }
+    // And back to System restores the normal R8-R12.
+    cpu.set_raw_reg(0, 0x0000001F)
+    exec_msr(mut cpu, i)
+    assert cpu.cpsr().mode() == MODE_SYSTEM
+    for k in 0..5 {
+        assert cpu.raw_reg(8 + k) == (0x180 + k).to_u32()
+        assert cpu.r8_12_fiq(k) == (0xF8000001 + k).to_u32()
+    }
+    assert cpu.raw_reg(13) == 0x03007F00
+    assert cpu.raw_reg(14) == 0x11112222
+}
+
+test "misc exec: msr writes a banked spsr without touching cpsr" {
+    // msr spsr_fc, r0   e169f000 (bit 22 selects SPSR)
+    let i = decode_arm(0xE169F000, 0x08000000)
+    assert i.op() is .Msr
+    assert i.psr().spsr()
+    assert i.psr().mask() == 9
+    let cpu = Cpu.new()
+    cpu.set_cpsr(Cpsr.from_word(MODE_IRQ.to_u32()))
+    cpu.set_banked_spsr(BANK_IRQ, 0x12345678)
+    cpu.set_raw_reg(0, 0x600000D3)   // Z + C + control 0xD3
+    exec_msr(mut cpu, i)
+    // Control byte and flags byte are replaced; the two middle bytes of the
+    // old SPSR (0x345600) are preserved.
+    assert cpu.banked_spsr(BANK_IRQ) == 0x603456D3
+    assert cpu.cpsr().word() == MODE_IRQ.to_u32()
+    assert cpu.banked_spsr(BANK_SUPERVISOR) == 0
+}

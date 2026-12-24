@@ -1,0 +1,141 @@
+namespace mf.core
+
+// Tests for cpu_state.blood against the ARM7TDMI state rules.
+
+test "cpu cpsr: word masking and bit accessors" {
+    let c = Cpsr.from_word(0xFFFFFFFF)
+    assert c.word() == 0xF00000FF
+    assert c.n() && c.z() && c.c() && c.v()
+    assert c.i() && c.f() && c.t()
+    assert c.mode() == 0x1F
+    let plain = Cpsr.from_word(0)
+    assert plain.mode() == 0
+    assert !plain.n() && !plain.z() && !plain.c() && !plain.v()
+    assert !plain.i() && !plain.f() && !plain.t()
+}
+
+test "cpu cpsr: mode and flag setters preserve the other fields" {
+    let c = Cpsr.from_word(MODE_SYSTEM.to_u32() | 0x80)
+    let m = c.with_mode(MODE_IRQ)
+    assert m.mode() == MODE_IRQ
+    assert m.i()
+    let off = m.with_i(false).with_f(true).with_t(true)
+    assert !off.i()
+    assert off.f()
+    assert off.t()
+    let nz = off.with_nz_result(0x80000000)
+    assert nz.n()
+    assert !nz.z()
+    assert nz.t()
+    let nzc = off.with_nz_result(0).with_c(true)
+    assert nzc.z() && nzc.c()
+    assert !nzc.n()
+    let x = nzc.with_nzcv(Flags.of(6))   // Z + C
+    assert !x.n() && x.z() && x.c() && !x.v()
+    assert x.mode() == MODE_IRQ
+}
+
+test "cpu: mode to bank mapping" {
+    assert cpu_bank_of(MODE_USER) == BANK_USER
+    assert cpu_bank_of(MODE_SYSTEM) == BANK_USER
+    assert cpu_bank_of(MODE_FIQ) == BANK_FIQ
+    assert cpu_bank_of(MODE_IRQ) == BANK_IRQ
+    assert cpu_bank_of(MODE_SUPERVISOR) == BANK_SUPERVISOR
+    assert cpu_bank_of(MODE_ABORT) == BANK_ABORT
+    assert cpu_bank_of(MODE_UNDEFINED) == BANK_UNDEFINED
+}
+
+test "cpu: PC reads add the pipeline offset" {
+    let cpu = Cpu.new()
+    let arm = decode_arm(0xE3A00001, 0x08000000)
+    assert cpu.reg(15, arm) == 0x08000008
+    let thumb = decode_thumb(0x2005, 0x08000002)
+    assert cpu.reg(15, thumb) == 0x08000006
+    cpu.set_reg(0, 0x12345678)
+    assert cpu.reg(0, arm) == 0x12345678
+}
+
+test "cpu: STM stores PC plus 4 with the THUMB bit clear" {
+    let cpu = Cpu.new()
+    let arm = decode_arm(0xE92D400F, 0x08000000)
+    assert cpu.stm_pc_store(arm) == 0x0800000C
+    let thumb = decode_thumb(0xB50F, 0x08000002)
+    assert cpu.stm_pc_store(thumb) == 0x08000008
+}
+
+test "cpu: mode switching banks R13/R14 per mode" {
+    let cpu = Cpu.new()
+    assert cpu.cpsr().mode() == MODE_SYSTEM
+    cpu.set_reg(13, 0x03007F00)
+    cpu.set_reg(14, 0x11111111)
+    cpu.switch_mode(MODE_IRQ)
+    assert cpu.cpsr().mode() == MODE_IRQ
+    assert cpu.banked_sp(BANK_USER) == 0x03007F00
+    assert cpu.banked_lr(BANK_USER) == 0x11111111
+    assert cpu.raw_reg(13) == 0       // IRQ bank starts empty
+    assert cpu.raw_reg(14) == 0
+    cpu.set_reg(13, 0x03001234)
+    cpu.set_reg(14, 0x22222222)
+    cpu.switch_mode(MODE_SYSTEM)
+    assert cpu.raw_reg(13) == 0x03007F00
+    assert cpu.raw_reg(14) == 0x11111111
+    assert cpu.banked_sp(BANK_IRQ) == 0x03001234
+    assert cpu.banked_lr(BANK_IRQ) == 0x22222222
+    cpu.switch_mode(MODE_IRQ)
+    assert cpu.raw_reg(13) == 0x03001234
+    assert cpu.raw_reg(14) == 0x22222222
+    // SVC has its own bank, untouched by IRQ's.
+    cpu.switch_mode(MODE_SUPERVISOR)
+    assert cpu.raw_reg(13) == 0
+    assert cpu.banked_sp(BANK_IRQ) == 0x03001234
+}
+
+test "cpu: FIQ banks R8-R12 as well" {
+    let cpu = Cpu.new()
+    for i in 0..5 {
+        cpu.set_reg((8 + i).to_u8(), (0x100 + i).to_u32())
+    }
+    cpu.switch_mode(MODE_FIQ)
+    assert cpu.raw_reg(8) == 0
+    assert cpu.raw_reg(12) == 0
+    cpu.set_reg(8, 0xF8000001)
+    cpu.set_reg(12, 0xF8000005)
+    cpu.switch_mode(MODE_SYSTEM)
+    assert cpu.raw_reg(8) == 0x100
+    assert cpu.raw_reg(12) == 0x104
+    cpu.switch_mode(MODE_FIQ)
+    assert cpu.raw_reg(8) == 0xF8000001
+    assert cpu.raw_reg(12) == 0xF8000005
+}
+
+test "cpu: IRQ entry sets up mode, SPSR, LR, vector and masks" {
+    let cpu = Cpu.new()
+    cpu.set_reg(13, 0x03007F00)
+    cpu.set_cpsr(Cpsr.from_word(MODE_SYSTEM.to_u32() | 0x40000000))   // Z set
+    cpu.enter_irq(0x08001234)
+    assert cpu.cpsr().mode() == MODE_IRQ
+    assert !cpu.cpsr().t()
+    assert cpu.cpsr().i()
+    assert cpu.cpsr().z()            // flags survive into the handler
+    assert !cpu.is_thumb()
+    assert cpu.raw_reg(15) == 0x18
+    assert cpu.raw_reg(14) == 0x08001238
+    assert cpu.raw_reg(13) == 0       // IRQ's banked SP
+    assert cpu.banked_sp(BANK_USER) == 0x03007F00
+    assert cpu.banked_spsr(BANK_IRQ) == (MODE_SYSTEM.to_u32() | 0x40000000)
+}
+
+test "cpu: SWI entry sets up supervisor mode, SPSR, LR and vector" {
+    let cpu = Cpu.new()
+    cpu.set_reg(13, 0x03007F00)
+    cpu.set_cpsr(Cpsr.from_word(MODE_SYSTEM.to_u32() | 0x20))   // T set
+    cpu.enter_swi(0x08001002)
+    assert cpu.cpsr().mode() == MODE_SUPERVISOR
+    assert !cpu.cpsr().t()
+    assert cpu.cpsr().i()
+    assert !cpu.is_thumb()
+    assert cpu.raw_reg(15) == 0x08
+    assert cpu.raw_reg(14) == 0x08001002
+    assert cpu.banked_sp(BANK_USER) == 0x03007F00
+    assert cpu.banked_spsr(BANK_SUPERVISOR) == (MODE_SYSTEM.to_u32() | 0x20)
+}

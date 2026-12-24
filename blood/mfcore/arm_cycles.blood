@@ -1,0 +1,96 @@
+namespace mf.core
+
+// Instruction cycle-cost helpers for the ARM7TDMI core.
+//
+// Ported from arm-recomp-core's profiles/armv4t_gba/arm_ir.cpp:
+// `instr_cycle_base` and `mul_wait_cycles`.
+
+@derive(Copy)
+pub enum MulKind { Signed, Unsigned }
+
+// Fixed part of an instruction's cycle cost (fetch + internal cycles).
+// Matches instr_cycle_base(IrOp) in arm_ir.cpp:
+//   1: all 16 data-processing ops (And Eor Sub Rsb Add Adc Sbc Rsc Tst Teq
+//      Cmp Cmn Orr Mov Bic Mvn), Mrs, Msr
+//   3: B, Bl, Bx, BlSuffix   (pipeline refill folded in; there is no BlxReg
+//      in this enum)
+//   1: BlPrefix
+//   2: Ldr, Ldrb, Ldrh, Ldrsb, Ldrsh
+//   1: Str, Strb, Strh
+//   2: Ldm      1: Stm
+//   3: Swp, Swpb
+//   1: Mul, Mla, Umull, Smull, Umlal, Smlal   (execute adds operand waits separately)
+//   3: Swi
+//   1: Undefined / anything else
+pub fn instr_cycle_base(op: Op) -> u64 {
+    if op is .And || op is .Eor || op is .Sub || op is .Rsb ||
+        op is .Add || op is .Adc || op is .Sbc || op is .Rsc ||
+        op is .Tst || op is .Teq || op is .Cmp || op is .Cmn ||
+        op is .Orr || op is .Mov || op is .Bic || op is .Mvn ||
+        op is .Mrs || op is .Msr {
+        return 1
+    }
+    if op is .B || op is .Bl || op is .Bx || op is .BlSuffix {
+        return 3
+    }
+    if op is .BlPrefix {
+        return 1
+    }
+    if op is .Ldr || op is .Ldrb || op is .Ldrh || op is .Ldrsb || op is .Ldrsh {
+        return 2
+    }
+    if op is .Str || op is .Strb || op is .Strh {
+        return 1
+    }
+    if op is .Ldm {
+        return 2
+    }
+    if op is .Stm {
+        return 1
+    }
+    if op is .Swp || op is .Swpb {
+        return 3
+    }
+    if op is .Mul || op is .Mla || op is .Umull || op is .Umlal ||
+        op is .Smull || op is .Smlal {
+        return 1
+    }
+    if op is .Swi {
+        return 3
+    }
+    1
+}
+
+// ARM7TDMI multiplier wait cycles. For Signed: early-terminate when bits
+// 31..8 are all 0s or all 1s (+1), else 31..16 all 0s/1s (+2), else 31..24
+// all 0s/1s (+3), else +4. For Unsigned: same but only the all-zero forms.
+// `extra` is added to the result (0 for MUL/SMULL/UMULL, 1 for MLA, 2 for
+// long accumulate variants).
+pub fn mul_wait_cycles(rs_value: u32, kind: MulKind, extra: u64) -> u64 {
+    let wait = extra
+    if kind is .Signed {
+        // Early-terminate on leading all-0s OR all-1s (the multiplier is
+        // treated as signed).
+        if (rs_value & 0xFFFFFF00) == 0xFFFFFF00 || (rs_value & 0xFFFFFF00) == 0 {
+            return wait + 1
+        }
+        if (rs_value & 0xFFFF0000) == 0xFFFF0000 || (rs_value & 0xFFFF0000) == 0 {
+            return wait + 2
+        }
+        if (rs_value & 0xFF000000) == 0xFF000000 || (rs_value & 0xFF000000) == 0 {
+            return wait + 3
+        }
+        return wait + 4
+    }
+    // Unsigned long multiply: early-terminate on leading all-0s only.
+    if (rs_value & 0xFFFFFF00) == 0 {
+        return wait + 1
+    }
+    if (rs_value & 0xFFFF0000) == 0 {
+        return wait + 2
+    }
+    if (rs_value & 0xFF000000) == 0 {
+        return wait + 3
+    }
+    wait + 4
+}

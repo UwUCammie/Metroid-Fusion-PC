@@ -1,0 +1,121 @@
+namespace mf.core
+
+// SHA-1 (FIPS 180-4).
+//
+// The port identifies ROMs and checks the co-op layout and MARS randomizer
+// signatures with SHA-1 (src/mf_options.cpp, src/mf_coop.cpp, src/mf_solo.cpp).
+// Written in plain Blood with 32-bit lanes carried in u64, so no wrapping
+// arithmetic is needed and there is no C or shim.
+
+pub fn sha1(data: [u8]) -> Vec<u8> {
+    let h0: u64 = 0x67452301
+    let h1: u64 = 0xEFCDAB89
+    let h2: u64 = 0x98BADCFE
+    let h3: u64 = 0x10325476
+    let h4: u64 = 0xC3D2E1F0
+
+    let msg = std.bytes.Bytes.new()
+    for i in 0..data.len() {
+        msg.push_byte(data[i])
+    }
+    msg.push_byte(128)
+    while msg.len() % 64 != 56 {
+        msg.push_byte(0)
+    }
+    let bit_len = data.len() * 8
+    for i in 0..8 {
+        let shift = (7 - i) * 8
+        msg.push_byte(((bit_len >> shift) & 255).to_u8())
+    }
+
+    let raw = msg.view_of()
+    let blocks = raw.len() / 64
+    for block in 0..blocks {
+        let w = Vec.new<u64>()
+        for i in 0..16 {
+            let at = block * 64 + i * 4
+            let word = (raw[at].to_u64() << 24) | (raw[at + 1].to_u64() << 16) |
+                       (raw[at + 2].to_u64() << 8) | raw[at + 3].to_u64()
+            w.push(word)
+        }
+        for i in 16..80 {
+            w.push(rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1))
+        }
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        for i in 0..80 {
+            let f: u64 = 0
+            let k: u64 = 0
+            if i < 20 {
+                f = (b & c) | ((b ^ 0xFFFFFFFF) & d)
+                k = 0x5A827999
+            } else if i < 40 {
+                f = b ^ c ^ d
+                k = 0x6ED9EBA1
+            } else if i < 60 {
+                f = (b & c) | (b & d) | (c & d)
+                k = 0x8F1BBCDC
+            } else {
+                f = b ^ c ^ d
+                k = 0xCA62C1D6
+            }
+            let temp = (rotl(a, 5) + f + e + k + w[i]) & 0xFFFFFFFF
+            e = d
+            d = c
+            c = rotl(b, 30)
+            b = a
+            a = temp
+        }
+        h0 = (h0 + a) & 0xFFFFFFFF
+        h1 = (h1 + b) & 0xFFFFFFFF
+        h2 = (h2 + c) & 0xFFFFFFFF
+        h3 = (h3 + d) & 0xFFFFFFFF
+        h4 = (h4 + e) & 0xFFFFFFFF
+    }
+
+    let state = Vec.new<u64>()
+    state.push(h0)
+    state.push(h1)
+    state.push(h2)
+    state.push(h3)
+    state.push(h4)
+    let out = Vec.new<u8>()
+    for i in 0..5 {
+        let v = state[i]
+        out.push(((v >> 24) & 255).to_u8())
+        out.push(((v >> 16) & 255).to_u8())
+        out.push(((v >> 8) & 255).to_u8())
+        out.push((v & 255).to_u8())
+    }
+    out
+}
+
+pub fn sha1_hex(data: [u8]) -> str {
+    let digest = sha1(data)
+    hex(digest.view_of())
+}
+
+// Lowercase hex for a byte string.
+pub fn hex(bytes_: [u8]) -> str {
+    let out = ""
+    let digits = "0123456789abcdef"
+    for i in 0..bytes_.len() {
+        let v = bytes_[i].to_u64()
+        std.text.push(mut out, sha1_slice_owned(digits, v >> 4, (v >> 4) + 1))
+        std.text.push(mut out, sha1_slice_owned(digits, v & 15, (v & 15) + 1))
+    }
+    out
+}
+
+fn rotl(x: u64, n: u64) -> u64 {
+    ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF
+}
+
+fn sha1_slice_owned(s: str, from: u64, to: u64) -> str {
+    let out = ""
+    std.text.push(mut out, s[from..to])
+    out
+}

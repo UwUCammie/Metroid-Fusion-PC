@@ -1,0 +1,109 @@
+namespace mf.core
+
+// Tests for gba_irq.blood against GBATEK's interrupt rules and the port's
+// documented HALT wake delay.
+
+test "irq: IE, IF and IME read back" {
+    let i = Irq.new()
+    assert i.read16(IRQ_IE) == 0
+    assert i.read16(IRQ_IF) == 0
+    assert i.read16(IRQ_IME) == 0
+    assert !i.master()
+    i.write16(IRQ_IE, 0x00FF)
+    i.write16(IRQ_IME, 1)
+    assert i.enabled() == 0x00FF
+    assert i.master()
+    assert i.read16(IRQ_IME) == 1
+    i.write16(IRQ_IME, 2)    // only bit 0 counts
+    assert !i.master()
+}
+
+test "irq: request, gate by IE and IME" {
+    let i = Irq.new()
+    i.request(IRQ_VBLANK | IRQ_TIMER0)
+    assert i.flags() == 0x0009
+    assert !i.asserted()          // IME off
+    i.write16(IRQ_IME, 1)
+    assert !i.asserted()          // IE off
+    i.write16(IRQ_IE, IRQ_VBLANK)
+    assert i.asserted()
+    assert i.pending() == IRQ_VBLANK
+    i.write16(IRQ_IE, IRQ_TIMER0)
+    assert i.asserted()
+    i.write16(IRQ_IE, IRQ_HBLANK)
+    assert !i.asserted()
+}
+
+test "irq: IF is write-1-to-clear" {
+    let i = Irq.new()
+    i.request(IRQ_VBLANK | IRQ_HBLANK | IRQ_TIMER0)
+    i.write16(IRQ_IF, IRQ_VBLANK | IRQ_HBLANK)
+    assert i.flags() == IRQ_TIMER0
+    assert i.read16(IRQ_IF) == IRQ_TIMER0
+    i.write16(IRQ_IF, 0)
+    assert i.flags() == IRQ_TIMER0
+    i.acknowledge(IRQ_TIMER0)
+    assert i.flags() == 0
+}
+
+test "irq: pending helpers and acknowledge" {
+    let i = Irq.new()
+    i.write16(IRQ_IE, 0xFFFF)
+    i.write16(IRQ_IME, 1)
+    i.request(IRQ_TIMER0 | IRQ_KEYPAD)
+    assert i.lowest_pending() == .Some(3)
+    i.acknowledge_pending()
+    assert i.flags() == 0
+    assert i.lowest_pending().is_none()
+    let none = Irq.new()
+    assert none.lowest_pending().is_none()
+}
+
+test "irq: HALT waits for an asserted IRQ and wakes with the delay" {
+    let i = Irq.new()
+    i.write16(IRQ_IE, IRQ_VBLANK)
+    i.write16(IRQ_IME, 1)
+    i.write16(IRQ_HALTCNT, 0)
+    assert i.is_halted()
+    assert !i.is_stopped()
+    assert i.wake() == 0            // nothing pending yet
+    assert i.is_halted()
+    i.request(IRQ_VBLANK)
+    assert i.wake() == WAKE_DELAY_CYCLES
+    assert !i.is_halted()
+    assert i.wake() == 0            // already awake
+}
+
+test "irq: STOP is a deeper halt and wakes the same way" {
+    let i = Irq.new()
+    i.write16(IRQ_IE, IRQ_KEYPAD)
+    i.write16(IRQ_IME, 1)
+    i.write16(IRQ_HALTCNT, 0x80)
+    assert i.is_stopped()
+    assert !i.is_halted()
+    i.request(IRQ_KEYPAD)
+    assert i.wake() == WAKE_DELAY_CYCLES
+    assert !i.is_stopped()
+}
+
+test "irq: HALTCNT values other than 0/0x80 do not sleep" {
+    let i = Irq.new()
+    i.write16(IRQ_HALTCNT, 0x01)
+    assert !i.is_halted()
+    assert !i.is_stopped()
+    i.write16(IRQ_HALTCNT, 0x7F)
+    assert !i.is_halted()
+    i.write16(IRQ_HALTCNT, 0x80)
+    assert i.is_stopped()
+}
+
+test "irq: vector and bit constants match the platform" {
+    assert IRQ_VECTOR == 0x18
+    assert IRQ_VBLANK == 0x0001
+    assert IRQ_HBLANK == 0x0002
+    assert IRQ_VCOUNT == 0x0004
+    assert IRQ_TIMER0 == 0x0008
+    assert IRQ_DMA0 == 0x0100
+    assert IRQ_KEYPAD == 0x1000
+    assert WAKE_DELAY_CYCLES == 7
+}

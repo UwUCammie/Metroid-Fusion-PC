@@ -1,0 +1,355 @@
+namespace mf.core
+
+// Parity tests for skin_pack.blood against src/mf_skin_pack.cpp's loader.
+
+fn put_magic(mut b: std.bytes.Bytes, version: u8) {
+    b.push_byte(77)
+    b.push_byte(70)
+    b.push_byte(83)
+    match version {
+        1 => b.push_byte(49),
+        2 => b.push_byte(50),
+        3 => b.push_byte(51),
+        _ => b.push_byte(52),
+    }
+}
+
+fn put_u16(mut b: std.bytes.Bytes, v: u64) {
+    b.push_byte((v & 255).to_u8())
+    b.push_byte(((v >> 8) & 255).to_u8())
+}
+
+fn put_u32(mut b: std.bytes.Bytes, v: u64) {
+    put_u16(mut b, v & 65535)
+    put_u16(mut b, (v >> 16) & 65535)
+}
+
+fn put_i16(mut b: std.bytes.Bytes, v: i64) {
+    let raw = if v < 0 { (v + 65536).to_u64() } else { v.to_u64() }
+    put_u16(mut b, raw)
+}
+
+fn put_tile(mut b: std.bytes.Bytes, key: u64) {
+    put_u32(mut b, key)
+    for _ in 0..32 {
+        b.push_byte(0)
+    }
+}
+
+fn put_scaled_tile(mut b: std.bytes.Bytes, key: u64, scale: u64) {
+    put_u32(mut b, key)
+    let n = 32 * scale * scale
+    for _ in 0..n {
+        b.push_byte(0)
+    }
+}
+
+fn put_palette(mut b: std.bytes.Bytes, key: u64) {
+    put_u32(mut b, key)
+    for _ in 0..32 {
+        b.push_byte(0)
+    }
+}
+
+// MFS3/MFS4 header with `sprites` 2x2 sprites and `bindings` bindings to come.
+fn put_full_header(mut b: std.bytes.Bytes, version: u8, scale: u64, sprites: u64, bindings: u64) {
+    put_magic(mut b, version)
+    b.push_byte(scale.to_u8())
+    b.push_byte(0)
+    put_u16(mut b, sprites)
+    for _ in 0..sprites {
+        put_u16(mut b, 2)
+        put_u16(mut b, 2)
+        b.push_byte(0)
+        b.push_byte(0)
+    }
+    put_u32(mut b, bindings)
+}
+
+// Binding bytes: MFS3 is 12 bytes, MFS4 is 20.
+fn put_binding(mut b: std.bytes.Bytes, version: u8, oam: u64, body: u64, legs: u64, sprite: u64,
+               x: i64, y: i64, flags: u64, tile_end: u64) {
+    put_u32(mut b, oam)
+    if version == 4 {
+        put_u32(mut b, body)
+        put_u32(mut b, legs)
+    }
+    put_u16(mut b, sprite)
+    put_i16(mut b, x)
+    put_i16(mut b, y)
+    b.push_byte(flags.to_u8())
+    b.push_byte(tile_end.to_u8())
+}
+
+test "pack: MFS1 tile and palette records" {
+    let b = std.bytes.Bytes.new()
+    put_magic(mut b, 1)
+    put_tile(mut b, 0x2B505A)
+    put_palette(mut b, 0x80000000 | 0x28DD7C)
+    assert accepts(b.view_of())
+    let info = parse(b.view_of())?
+    assert info.version() == 1
+    assert info.scale() == 1
+    assert info.sprites() == 0
+    assert info.bindings() == 0
+    assert info.records() == 2
+}
+
+test "pack: MFS2 scale sets the tile payload size" {
+    let b = std.bytes.Bytes.new()
+    put_magic(mut b, 2)
+    b.push_byte(2)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_byte(0)
+    put_scaled_tile(mut b, 0x2B505A, 2)
+    assert accepts(b.view_of())
+    let info = parse(b.view_of())?
+    assert info.version() == 2
+    assert info.scale() == 2
+    assert info.records() == 1
+}
+
+test "pack: MFS2 with no records is accepted like the C++ loader" {
+    let b = std.bytes.Bytes.new()
+    put_magic(mut b, 2)
+    b.push_byte(1)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_byte(0)
+    assert accepts(b.view_of())
+    let info = parse(b.view_of())?
+    assert info.scale() == 1
+    assert info.records() == 0
+}
+
+test "pack: bad header, scale and reserved bytes are rejected" {
+    let bad_magic = std.bytes.Bytes.new()
+    put_magic(mut bad_magic, 5)
+    assert !accepts(bad_magic.view_of())
+    let empty = std.bytes.Bytes.new()
+    assert !accepts(empty.view_of())
+    let short = std.bytes.Bytes.new()
+    put_magic(mut short, 2)
+    assert !accepts(short.view_of())
+    let bad_scale = std.bytes.Bytes.new()
+    put_magic(mut bad_scale, 2)
+    bad_scale.push_byte(5)
+    bad_scale.push_byte(0)
+    bad_scale.push_byte(0)
+    bad_scale.push_byte(0)
+    assert !accepts(bad_scale.view_of())
+    let zero_scale = std.bytes.Bytes.new()
+    put_magic(mut zero_scale, 2)
+    zero_scale.push_byte(0)
+    zero_scale.push_byte(0)
+    zero_scale.push_byte(0)
+    zero_scale.push_byte(0)
+    assert !accepts(zero_scale.view_of())
+    let reserved = std.bytes.Bytes.new()
+    put_magic(mut reserved, 2)
+    reserved.push_byte(1)
+    reserved.push_byte(0)
+    reserved.push_byte(1)
+    reserved.push_byte(0)
+    assert !accepts(reserved.view_of())
+}
+
+test "pack: MFS1 length must be a whole number of 36-byte records" {
+    let b = std.bytes.Bytes.new()
+    put_magic(mut b, 1)
+    put_tile(mut b, 0x2B505A)
+    b.push_byte(0)
+    assert !accepts(b.view_of())
+}
+
+test "pack: MFS4 sprites, bindings and records" {
+    let b = std.bytes.Bytes.new()
+    put_full_header(mut b, 4, 2, 1, 1)
+    put_binding(mut b, 4, 0x280000, 0, 0, 0, 0, 0, 0, 1)
+    put_scaled_tile(mut b, 0x2B505A, 2)
+    put_palette(mut b, 0x80000000 | 0x28DD7C)
+    assert accepts(b.view_of())
+    let info = parse(b.view_of())?
+    assert info.version() == 4
+    assert info.scale() == 2
+    assert info.sprites() == 1
+    assert info.bindings() == 1
+    assert info.records() == 2
+}
+
+test "pack: MFS3 twelve-byte bindings" {
+    let b = std.bytes.Bytes.new()
+    put_full_header(mut b, 3, 1, 1, 1)
+    put_binding(mut b, 3, 0x280002, 0, 0, 0, -4, 6, 3, 128)
+    put_tile(mut b, 0x2B505A)
+    assert accepts(b.view_of())
+    let info = parse(b.view_of())?
+    assert info.version() == 3
+    assert info.sprites() == 1
+    assert info.bindings() == 1
+}
+
+test "pack: binding flags follow the version" {
+    let ok3 = std.bytes.Bytes.new()
+    put_full_header(mut ok3, 3, 1, 1, 1)
+    put_binding(mut ok3, 3, 0x280000, 0, 0, 0, 0, 0, 3, 1)
+    assert accepts(ok3.view_of())
+    let bad3 = std.bytes.Bytes.new()
+    put_full_header(mut bad3, 3, 1, 1, 1)
+    put_binding(mut bad3, 3, 0x280000, 0, 0, 0, 0, 0, 4, 1)
+    assert !accepts(bad3.view_of())
+    let ok4 = std.bytes.Bytes.new()
+    put_full_header(mut ok4, 4, 1, 1, 1)
+    put_binding(mut ok4, 4, 0x280000, 0, 0, 0, 0, 0, 31, 1)
+    assert accepts(ok4.view_of())
+    let bad4 = std.bytes.Bytes.new()
+    put_full_header(mut bad4, 4, 1, 1, 1)
+    put_binding(mut bad4, 4, 0x280000, 0, 0, 0, 0, 0, 32, 1)
+    assert !accepts(bad4.view_of())
+}
+
+test "pack: binding field ranges" {
+    let odd = std.bytes.Bytes.new()
+    put_full_header(mut odd, 4, 1, 1, 1)
+    put_binding(mut odd, 4, 0x280001, 0, 0, 0, 0, 0, 0, 1)
+    assert !accepts(odd.view_of())
+    let low_oam = std.bytes.Bytes.new()
+    put_full_header(mut low_oam, 4, 1, 1, 1)
+    put_binding(mut low_oam, 4, 0x27FFFE, 0, 0, 0, 0, 0, 0, 1)
+    assert !accepts(low_oam.view_of())
+    let sprite = std.bytes.Bytes.new()
+    put_full_header(mut sprite, 4, 1, 1, 1)
+    put_binding(mut sprite, 4, 0x280000, 0, 0, 1, 0, 0, 0, 1)
+    assert !accepts(sprite.view_of())
+    let x = std.bytes.Bytes.new()
+    put_full_header(mut x, 4, 1, 1, 1)
+    put_binding(mut x, 4, 0x280000, 0, 0, 0, 513, 0, 0, 1)
+    assert !accepts(x.view_of())
+    let y = std.bytes.Bytes.new()
+    put_full_header(mut y, 4, 1, 1, 1)
+    put_binding(mut y, 4, 0x280000, 0, 0, 0, 0, -513, 0, 1)
+    assert !accepts(y.view_of())
+    let body = std.bytes.Bytes.new()
+    put_full_header(mut body, 4, 1, 1, 1)
+    put_binding(mut body, 4, 0x280000, 0x27FFFE, 0, 0, 0, 0, 0, 1)
+    assert !accepts(body.view_of())
+    let body_ok = std.bytes.Bytes.new()
+    put_full_header(mut body_ok, 4, 1, 1, 1)
+    put_binding(mut body_ok, 4, 0x280000, 0x2A0000, 0x31FFFE, 0, 0, 0, 0, 1)
+    assert accepts(body_ok.view_of())
+    let zero_end = std.bytes.Bytes.new()
+    put_full_header(mut zero_end, 4, 1, 1, 1)
+    put_binding(mut zero_end, 4, 0x280000, 0, 0, 0, 0, 0, 0, 0)
+    assert !accepts(zero_end.view_of())
+    let big_end = std.bytes.Bytes.new()
+    put_full_header(mut big_end, 4, 1, 1, 1)
+    put_binding(mut big_end, 4, 0x280000, 0, 0, 0, 0, 0, 0, 129)
+    assert !accepts(big_end.view_of())
+}
+
+test "pack: bindings must be strictly ascending" {
+    let same = std.bytes.Bytes.new()
+    put_full_header(mut same, 4, 1, 1, 2)
+    put_binding(mut same, 4, 0x280000, 0, 0, 0, 0, 0, 0, 1)
+    put_binding(mut same, 4, 0x280000, 0, 0, 0, 0, 0, 0, 1)
+    assert !accepts(same.view_of())
+    let descending = std.bytes.Bytes.new()
+    put_full_header(mut descending, 4, 1, 1, 2)
+    put_binding(mut descending, 4, 0x280004, 0, 0, 0, 0, 0, 0, 1)
+    put_binding(mut descending, 4, 0x280000, 0, 0, 0, 0, 0, 0, 1)
+    assert !accepts(descending.view_of())
+    let armed = std.bytes.Bytes.new()
+    put_full_header(mut armed, 4, 1, 1, 2)
+    put_binding(mut armed, 4, 0x280000, 0, 0, 0, 0, 0, 0, 1)
+    put_binding(mut armed, 4, 0x280000, 0, 0, 0, 0, 0, 16, 1)
+    assert accepts(armed.view_of())
+    let wrong_order = std.bytes.Bytes.new()
+    put_full_header(mut wrong_order, 4, 1, 1, 2)
+    put_binding(mut wrong_order, 4, 0x280000, 0, 0, 0, 0, 0, 16, 1)
+    put_binding(mut wrong_order, 4, 0x280000, 0, 0, 0, 0, 0, 0, 1)
+    assert !accepts(wrong_order.view_of())
+}
+
+test "pack: record keys must be valid and strictly ascending" {
+    let unordered = std.bytes.Bytes.new()
+    put_magic(mut unordered, 1)
+    put_tile(mut unordered, 0x2B505E)
+    put_tile(mut unordered, 0x2B505A)
+    assert !accepts(unordered.view_of())
+    let odd = std.bytes.Bytes.new()
+    put_magic(mut odd, 1)
+    put_tile(mut odd, 0x2B505B)
+    assert !accepts(odd.view_of())
+    let low = std.bytes.Bytes.new()
+    put_magic(mut low, 1)
+    put_tile(mut low, 0x2B5058)
+    assert !accepts(low.view_of())
+    let high = std.bytes.Bytes.new()
+    put_magic(mut high, 1)
+    put_tile(mut high, 0x2E4650)
+    assert !accepts(high.view_of())
+    let misaligned = std.bytes.Bytes.new()
+    put_magic(mut misaligned, 1)
+    put_palette(mut misaligned, 0x80000000 | (0x28DD7C + 16))
+    assert !accepts(misaligned.view_of())
+    let palette_high = std.bytes.Bytes.new()
+    put_magic(mut palette_high, 1)
+    put_u32(mut palette_high, 0x80000000 | 0x28DD7C)
+    palette_high.push_byte(0)
+    palette_high.push_byte(0x80)
+    for _ in 0..30 {
+        palette_high.push_byte(0)
+    }
+    assert !accepts(palette_high.view_of())
+}
+
+test "pack: truncated payloads and trailing bytes are rejected" {
+    let truncated = std.bytes.Bytes.new()
+    put_magic(mut truncated, 1)
+    put_u32(mut truncated, 0x2B505A)
+    for _ in 0..31 {
+        truncated.push_byte(0)
+    }
+    assert !accepts(truncated.view_of())
+    let tail = std.bytes.Bytes.new()
+    put_magic(mut tail, 1)
+    put_tile(mut tail, 0x2B505A)
+    tail.push_byte(1)
+    tail.push_byte(2)
+    assert !accepts(tail.view_of())
+}
+
+test "pack: sprite table bounds" {
+    let too_many = std.bytes.Bytes.new()
+    put_magic(mut too_many, 4)
+    too_many.push_byte(1)
+    too_many.push_byte(0)
+    put_u16(mut too_many, 1025)
+    assert !accepts(too_many.view_of())
+    let zero_size = std.bytes.Bytes.new()
+    put_magic(mut zero_size, 4)
+    zero_size.push_byte(1)
+    zero_size.push_byte(0)
+    put_u16(mut zero_size, 1)
+    put_u16(mut zero_size, 0)
+    put_u16(mut zero_size, 8)
+    assert !accepts(zero_size.view_of())
+    let wide = std.bytes.Bytes.new()
+    put_magic(mut wide, 4)
+    wide.push_byte(1)
+    wide.push_byte(0)
+    put_u16(mut wide, 1)
+    put_u16(mut wide, 257)
+    put_u16(mut wide, 8)
+    assert !accepts(wide.view_of())
+    let cut = std.bytes.Bytes.new()
+    put_magic(mut cut, 4)
+    cut.push_byte(1)
+    cut.push_byte(0)
+    put_u16(mut cut, 1)
+    put_u16(mut cut, 4)
+    put_u16(mut cut, 4)
+    cut.push_byte(0)
+    assert !accepts(cut.view_of())
+}

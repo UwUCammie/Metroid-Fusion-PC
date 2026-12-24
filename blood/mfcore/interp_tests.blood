@@ -1,0 +1,279 @@
+namespace mf.core
+
+// Tests for interp.blood: a tiny fetch-decode-execute harness over a synthetic
+// cartridge at 0x08000000, checking registers, flags, memory and results.
+
+fn it_word_bytes(mut bytes: Vec<u8>, word: u32) {
+    bytes.push((word & 255).to_u8())
+    bytes.push(((word >> 8) & 255).to_u8())
+    bytes.push(((word >> 16) & 255).to_u8())
+    bytes.push(((word >> 24) & 255).to_u8())
+}
+
+fn it_half_bytes(mut bytes: Vec<u8>, hw: u16) {
+    bytes.push((hw & 255).to_u8())
+    bytes.push(((hw >> 8) & 255).to_u8())
+}
+
+fn it_bus(rom: [u8]) -> Bus {
+    let bios = std.bytes.Bytes.new()
+    Bus.new(bios.view_of(), rom, 0)
+}
+
+fn it_cpu_at_start() -> Cpu {
+    let c = Cpu.new()
+    c.set_raw_reg(15, 0x08000000)
+    c
+}
+
+fn it_run_arm(mut cpu: Cpu, mut bus: Bus, rom_len: u32, limit: u64) -> StepResult {
+    let last: StepResult = .Normal
+    let i: u64 = 0
+    while i < limit {
+        let pc = cpu.raw_reg(15)
+        if pc < 0x08000000 || pc + 4 > 0x08000000 + rom_len { return .Branched }
+        let word = bus.read32(pc)
+        let instr = decode_arm(word, pc)
+        let out = interp_step(mut cpu, mut bus, instr)
+        last = out.result()
+        if last is .Normal || last is .Branched {
+        } else {
+            return last
+        }
+        i += 1
+    }
+    last
+}
+
+fn it_run_thumb(mut cpu: Cpu, mut bus: Bus, rom_len: u32, limit: u64) -> StepResult {
+    let last: StepResult = .Normal
+    let i: u64 = 0
+    while i < limit {
+        let pc = cpu.raw_reg(15)
+        if pc < 0x08000000 || pc + 2 > 0x08000000 + rom_len { return .Branched }
+        let hw = bus.read16(pc)
+        let instr = decode_thumb(hw, pc)
+        let out = interp_step(mut cpu, mut bus, instr)
+        last = out.result()
+        if last is .Normal || last is .Branched {
+        } else {
+            return last
+        }
+        i += 1
+    }
+    last
+}
+
+test "interp: ARM arithmetic and flags" {
+    let rom = Vec.new<u8>()
+    it_word_bytes(mut rom, 0xE3A00005)   // mov r0, #5
+    it_word_bytes(mut rom, 0xE2800003)   // add r0, r0, #3
+    it_word_bytes(mut rom, 0xE3500008)   // cmp r0, #8
+    let bus = it_bus(rom.view_of())
+    let cpu = it_cpu_at_start()
+    it_run_arm(mut cpu, mut bus, rom.len().to_u32(), 10)
+    assert cpu.raw_reg(0) == 8
+    assert cpu.cpsr().z()
+    assert cpu.cpsr().c()                // 8 - 8 has no borrow
+    assert cpu.raw_reg(15) == 0x0800000C
+}
+
+test "interp: ARM shifted operands and logical flags" {
+    let rom = Vec.new<u8>()
+    it_word_bytes(mut rom, 0xE3A01003)   // mov r1, #3
+    it_word_bytes(mut rom, 0xE1A00181)   // mov r0, r1, lsl #3  -> 24
+    it_word_bytes(mut rom, 0xE1B02181)   // movs r2, r1, lsl #3 -> N/Z from 24
+    let bus = it_bus(rom.view_of())
+    let cpu = it_cpu_at_start()
+    it_run_arm(mut cpu, mut bus, rom.len().to_u32(), 10)
+    assert cpu.raw_reg(0) == 24
+    assert cpu.raw_reg(2) == 24
+    assert !cpu.cpsr().z()
+    assert !cpu.cpsr().n()
+    assert !cpu.cpsr().c()                // the last bit shifted out was 0
+}
+
+test "interp: ARM subtraction, carry and overflow flags" {
+    let rom = Vec.new<u8>()
+    it_word_bytes(mut rom, 0xE3A00000)   // mov r0, #0
+    it_word_bytes(mut rom, 0xE3E01000)   // mvn r1, #0 -> 0xFFFFFFFF
+    it_word_bytes(mut rom, 0xE0902001)   // adds r2, r0, r1 -> 0xFFFFFFFF (N, no C)
+    let bus = it_bus(rom.view_of())
+    let cpu = it_cpu_at_start()
+    it_run_arm(mut cpu, mut bus, rom.len().to_u32(), 10)
+    assert cpu.raw_reg(1) == 0xFFFFFFFF
+    assert cpu.raw_reg(2) == 0xFFFFFFFF
+    assert cpu.cpsr().n()
+    assert !cpu.cpsr().c()
+    assert !cpu.cpsr().v()
+    assert !cpu.cpsr().z()
+
+    // 2 + 0xFFFFFFFE wraps to 0 with carry.
+    let rom2 = Vec.new<u8>()
+    it_word_bytes(mut rom2, 0xE3A00002)  // mov r0, #2
+    it_word_bytes(mut rom2, 0xE3E01001)  // mvn r1, #1 -> 0xFFFFFFFE
+    it_word_bytes(mut rom2, 0xE0902001)  // adds r2, r0, r1
+    let bus2 = it_bus(rom2.view_of())
+    let cpu2 = it_cpu_at_start()
+    it_run_arm(mut cpu2, mut bus2, rom2.len().to_u32(), 10)
+    assert cpu2.raw_reg(2) == 0
+    assert cpu2.cpsr().z()
+    assert cpu2.cpsr().c()
+    assert !cpu2.cpsr().n()
+}
+
+test "interp: ARM conditions skip instructions" {
+    let rom = Vec.new<u8>()
+    it_word_bytes(mut rom, 0xE3A00001)   // mov r0, #1 -> Z=0
+    it_word_bytes(mut rom, 0x03A00099)   // moveq r0, #0x99 (skipped)
+    it_word_bytes(mut rom, 0x13A00042)   // movne r0, #0x42 (runs)
+    let bus = it_bus(rom.view_of())
+    let cpu = it_cpu_at_start()
+    it_run_arm(mut cpu, mut bus, rom.len().to_u32(), 10)
+    assert cpu.raw_reg(0) == 0x42
+}
+
+test "interp: ARM word, byte and halfword loads and stores" {
+    let rom = Vec.new<u8>()
+    it_word_bytes(mut rom, 0xE3A00402)   // mov r0, #0x02000000
+    it_word_bytes(mut rom, 0xE3A01007)   // mov r1, #7
+    it_word_bytes(mut rom, 0xE5801000)   // str r1, [r0]
+    it_word_bytes(mut rom, 0xE5902000)   // ldr r2, [r0]
+    it_word_bytes(mut rom, 0xE5C01005)   // strb r1, [r0, #5]
+    it_word_bytes(mut rom, 0xE5D03005)   // ldrb r3, [r0, #5]
+    it_word_bytes(mut rom, 0xE1C010B8)   // strh r1, [r0, #8]
+    it_word_bytes(mut rom, 0xE1D040B8)   // ldrh r4, [r0, #8]
+    let bus = it_bus(rom.view_of())
+    let cpu = it_cpu_at_start()
+    it_run_arm(mut cpu, mut bus, rom.len().to_u32(), 20)
+    assert cpu.raw_reg(2) == 7
+    assert cpu.raw_reg(3) == 7
+    assert cpu.raw_reg(4) == 7
+    assert bus.read32(0x02000000) == 7
+    assert bus.read8(0x02000005).to_u32() == 7
+    assert bus.read16(0x02000008).to_u32() == 7
+}
+
+test "interp: ARM register offset, post-index writeback and PC loads" {
+    let rom = Vec.new<u8>()
+    it_word_bytes(mut rom, 0xE3A01402)   // mov r1, #0x02000000
+    it_word_bytes(mut rom, 0xE3A02003)   // mov r2, #3
+    it_word_bytes(mut rom, 0xE3A00009)   // mov r0, #9
+    it_word_bytes(mut rom, 0xE7810102)   // str r0, [r1, r2, lsl #2] -> [0x0200000C]
+    it_word_bytes(mut rom, 0xE4910004)   // ldr r0, [r1], #4 -> r0=[0x02000000], r1 += 4
+    let bus = it_bus(rom.view_of())
+    let cpu = it_cpu_at_start()
+    it_run_arm(mut cpu, mut bus, rom.len().to_u32(), 20)
+    assert bus.read32(0x0200000C) == 9
+    assert cpu.raw_reg(1) == 0x02000004
+    assert cpu.raw_reg(0) == 0
+
+    // ldr r0, [pc, #4] at 0x08000000 reads the literal at 0x0800000C.
+    let lit_rom = Vec.new<u8>()
+    it_word_bytes(mut lit_rom, 0xE59F0004)   // ldr r0, [pc, #4]
+    it_word_bytes(mut lit_rom, 0xE1A01000)   // mov r1, r0
+    it_word_bytes(mut lit_rom, 0xEAFFFFFE)   // b .
+    it_word_bytes(mut lit_rom, 0x12345678)   // literal at 0x0800000C
+    let bus2 = it_bus(lit_rom.view_of())
+    let cpu2 = it_cpu_at_start()
+    it_run_arm(mut cpu2, mut bus2, lit_rom.len().to_u32(), 4)
+    assert cpu2.raw_reg(0) == 0x12345678
+    assert cpu2.raw_reg(1) == 0x12345678
+}
+
+test "interp: ARM branch, link and exchange" {
+    let rom = Vec.new<u8>()
+    it_word_bytes(mut rom, 0xEB000001)   // bl 0x0800000C, LR = 0x08000004
+    it_word_bytes(mut rom, 0xE3A0002A)   // mov r0, #42   (return lands here)
+    it_word_bytes(mut rom, 0xEAFFFFFE)   // b .           (spin)
+    it_word_bytes(mut rom, 0xE12FFF1E)   // bx lr
+    let bus = it_bus(rom.view_of())
+    let cpu = it_cpu_at_start()
+    let result = it_run_arm(mut cpu, mut bus, rom.len().to_u32(), 10)
+    assert result is .Branched
+    assert cpu.raw_reg(0) == 42
+    assert cpu.raw_reg(14) == 0x08000004
+    assert cpu.raw_reg(15) == 0x08000008
+}
+
+test "interp: ARM exception return via SUBS PC, LR, #4" {
+    let rom = Vec.new<u8>()
+    it_word_bytes(mut rom, 0xE25EF004)   // subs pc, lr, #4
+    let bus = it_bus(rom.view_of())
+    let cpu = it_cpu_at_start()
+    cpu.set_cpsr(Cpsr.from_word(MODE_SYSTEM.to_u32()))
+    cpu.set_raw_reg(13, 0x03007F00)
+    cpu.enter_irq(0x08001000)
+    assert cpu.cpsr().mode() == MODE_IRQ
+    let instr = decode_arm(0xE25EF004, 0x18)
+    let out = interp_step(mut cpu, mut bus, instr)
+    assert out.result() is .ExceptionReturn
+    assert cpu.raw_reg(15) == 0x08001000
+    assert cpu.cpsr().mode() == MODE_SYSTEM
+    assert !cpu.cpsr().i()
+    assert cpu.raw_reg(13) == 0x03007F00
+}
+
+test "interp: THUMB arithmetic and memory" {
+    let rom = Vec.new<u8>()
+    it_half_bytes(mut rom, 0x2105)   // movs r1, #5
+    it_half_bytes(mut rom, 0x2203)   // movs r2, #3
+    it_half_bytes(mut rom, 0x1888)   // adds r0, r1, r2
+    it_half_bytes(mut rom, 0x3005)   // adds r0, #5
+    it_half_bytes(mut rom, 0x00C8)   // lsls r0, r1, #3 -> 40
+    it_half_bytes(mut rom, 0x1840)   // adds r0, r0, r1 -> 45
+    it_half_bytes(mut rom, 0x1A80)   // subs r0, r0, r2 -> 42
+    let bus = it_bus(rom.view_of())
+    let cpu = it_cpu_at_start()
+    cpu.set_cpsr(Cpsr.from_word(0x1F | 0x20))   // THUMB
+    cpu.set_raw_reg(15, 0x08000000)
+    let result = it_run_thumb(mut cpu, mut bus, rom.len().to_u32(), 20)
+    assert cpu.raw_reg(1) == 5
+    assert cpu.raw_reg(2) == 3
+    assert cpu.raw_reg(0) == 42
+    assert result is .Branched
+}
+
+test "interp: THUMB push and pop through the stack" {
+    let rom = Vec.new<u8>()
+    it_half_bytes(mut rom, 0x2005)   // movs r0, #5
+    it_half_bytes(mut rom, 0xB50F)   // push {r0-r3, lr}
+    it_half_bytes(mut rom, 0x2000)   // movs r0, #0
+    it_half_bytes(mut rom, 0xBD0F)   // pop {r0-r3, pc}
+    let bus = it_bus(rom.view_of())
+    let cpu = it_cpu_at_start()
+    cpu.set_cpsr(Cpsr.from_word(0x1F | 0x20))
+    cpu.set_raw_reg(13, 0x03007F00)
+    cpu.set_raw_reg(14, 0x08000101)  // LR (THUMB bit set)
+    cpu.set_raw_reg(15, 0x08000000)
+    let result = it_run_thumb(mut cpu, mut bus, rom.len().to_u32(), 10)
+    assert result is .Branched
+    assert cpu.raw_reg(0) == 5       // restored by pop
+    assert cpu.raw_reg(13) == 0x03007F00
+    assert cpu.raw_reg(15) == 0x08000100   // PC loaded from the pushed LR, bit 0 cleared
+}
+
+test "interp: cycle costs" {
+    let bus_rom = Vec.new<u8>()
+    let bus = it_bus(bus_rom.view_of())
+    let cpu = it_cpu_at_start()
+    let out1 = interp_step(mut cpu, mut bus, decode_arm(0xE3A00001, 0x08000000))
+    assert out1.cycles() == 1
+    assert cpu.raw_reg(15) == 0x08000004
+    // add r0, r1, r0, lsl r1: register-shifted operand costs one extra cycle
+    let out2 = interp_step(mut cpu, mut bus, decode_arm(0xE0810110, 0x08000004))
+    assert out2.cycles() == 2
+}
+
+test "interp: undefined and SWI results" {
+    let bus_rom = Vec.new<u8>()
+    let bus = it_bus(bus_rom.view_of())
+    let cpu = it_cpu_at_start()
+    let undefined = decode_arm(0xE6000010, 0x08000000)
+    assert interp_step(mut cpu, mut bus, undefined).result() is .Undefined
+    assert cpu.raw_reg(15) == 0x08000000
+    let swi = decode_arm(0xEF000000, 0x08000000)
+    let out = interp_step(mut cpu, mut bus, swi)
+    assert out.result() is .Swi
+    assert out.cycles() == 3
+}

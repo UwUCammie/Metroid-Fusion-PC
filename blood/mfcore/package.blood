@@ -1,0 +1,4 @@
+Package {
+    name: "mf.core"
+    version: "0.1.0"
+}

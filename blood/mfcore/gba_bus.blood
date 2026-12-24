@@ -1,0 +1,174 @@
+namespace mf.core
+
+// The GBA bus: backing storage for every memory mem_region plus 8/16/32-bit
+// little-endian access through the memory map.
+//
+// Foundation for the Blood runtime. Storage use, mirroring and the read-only
+// rules follow gbarecomp's GbaBus (gba_bus.cpp) and gba_memory.h. IO registers,
+// DMA, timers, IRQ, the PPU/OAM semantics and open-bus values are device work
+// for the next steps: IO reads return 0 and IO writes are ignored here.
+
+pub struct Bus {
+    bios: Vec<u8>,
+    ewram: Vec<u8>,
+    iwram: Vec<u8>,
+    pal: Vec<u8>,
+    vram: Vec<u8>,
+    oam: Vec<u8>,
+    rom: Vec<u8>,
+    sram: Vec<u8>,
+}
+
+// Builds a bus. The BIOS is copied into a 16 KB buffer, the save chip is
+// `sram_size` bytes (0 = no save), and everything else starts zeroed.
+pub fn Bus.new(bios: [u8], rom: [u8], sram_size: u64) -> Bus {
+    Bus {
+        bios: copy_into(bios, BIOS_SIZE),
+        ewram: zeros(EWRAM_SIZE),
+        iwram: zeros(IWRAM_SIZE),
+        pal: zeros(PAL_SIZE),
+        vram: zeros(VRAM_SIZE),
+        oam: zeros(OAM_SIZE),
+        rom: copy_bytes(rom),
+        sram: zeros(sram_size),
+    }
+}
+
+pub fn Bus.rom_len(b: Bus) -> u64 { b.rom.len() }
+pub fn Bus.sram_len(b: Bus) -> u64 { b.sram.len() }
+
+pub fn Bus.read8(b: Bus, addr: u32) -> u8 {
+    let mem_region = classify(addr)
+    let off = resolve_offset(addr, mem_region)
+    if mem_region is .Bios {
+        return b.bios[off]
+    }
+    if mem_region is .Ewram {
+        return b.ewram[off]
+    }
+    if mem_region is .Iwram {
+        return b.iwram[off]
+    }
+    if mem_region is .Pal {
+        return b.pal[off]
+    }
+    if mem_region is .Vram {
+        if off < VRAM_SIZE { return b.vram[off] }
+        return 0
+    }
+    if mem_region is .Oam {
+        return b.oam[off]
+    }
+    if mem_region is .Rom {
+        return rom_byte(b, off)
+    }
+    if mem_region is .Save {
+        return sram_byte(b, off)
+    }
+    0  // IO and open bus: device work
+}
+
+pub fn Bus.read16(b: Bus, addr: u32) -> u16 {
+    let lo = b.read8(addr).to_u16()
+    let hi = b.read8(addr + 1).to_u16()
+    lo | (hi << 8)
+}
+
+pub fn Bus.read32(b: Bus, addr: u32) -> u32 {
+    let lo = b.read16(addr).to_u32()
+    let hi = b.read16(addr + 2).to_u32()
+    lo | (hi << 16)
+}
+
+pub fn Bus.write8(mut b: Bus, addr: u32, value: u8) {
+    let mem_region = classify(addr)
+    let off = resolve_offset(addr, mem_region)
+    if mem_region is .Bios || mem_region is .Rom || mem_region is .Io || mem_region is .OpenBus {
+        return
+    }
+    if mem_region is .Ewram {
+        b.ewram[off] = value
+        return
+    }
+    if mem_region is .Iwram {
+        b.iwram[off] = value
+        return
+    }
+    if mem_region is .Pal {
+        b.pal[off] = value
+        return
+    }
+    if mem_region is .Vram {
+        if off < VRAM_SIZE { b.vram[off] = value }
+        return
+    }
+    if mem_region is .Oam {
+        b.oam[off] = value
+        return
+    }
+    if mem_region is .Save {
+        if b.sram.len() > 0 {
+            b.sram[sram_offset(b, off)] = value
+        }
+    }
+}
+
+pub fn Bus.write16(mut b: Bus, addr: u32, value: u16) {
+    b.write8(addr, (value & 0xFF).to_u8())
+    b.write8(addr + 1, (value >> 8).to_u8())
+}
+
+pub fn Bus.write32(mut b: Bus, addr: u32, value: u32) {
+    b.write16(addr, (value & 0xFFFF).to_u16())
+    b.write16(addr + 2, (value >> 16).to_u16())
+}
+
+// ROM mirrors a power-of-two cartridge across its whole 32 MB window; other
+// sizes read their own bytes and zero beyond (real ROMs are powers of two).
+fn rom_byte(b: Bus, off: u64) -> u8 {
+    let len = b.rom.len()
+    if len == 0 { return 0 }
+    if is_power_of_two(len) { return b.rom[off & (len - 1)] }
+    if off < len { return b.rom[off] }
+    0
+}
+
+fn sram_offset(b: Bus, off: u64) -> u64 {
+    let len = b.sram.len()
+    if is_power_of_two(len) { off & (len - 1) } else if off < len { off } else { 0 }
+}
+
+fn sram_byte(b: Bus, off: u64) -> u8 {
+    let len = b.sram.len()
+    if len == 0 { return 0 }
+    b.sram[sram_offset(b, off)]
+}
+
+fn is_power_of_two(n: u64) -> bool {
+    n > 0 && (n & (n - 1)) == 0
+}
+
+fn zeros(n: u64) -> Vec<u8> {
+    let v = Vec.new<u8>()
+    for _ in 0..n {
+        v.push(0)
+    }
+    v
+}
+
+fn copy_bytes(src: [u8]) -> Vec<u8> {
+    let v = Vec.new<u8>()
+    for i in 0..src.len() {
+        v.push(src[i])
+    }
+    v
+}
+
+fn copy_into(src: [u8], size: u64) -> Vec<u8> {
+    let v = zeros(size)
+    let n = if src.len() < size { src.len() } else { size }
+    for i in 0..n {
+        v[i] = src[i]
+    }
+    v
+}

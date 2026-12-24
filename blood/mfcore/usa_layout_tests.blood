@@ -1,0 +1,62 @@
+namespace mf.core
+
+// Parity tests for usa_layout.blood. Synthetic images only; the real retail
+// cartridge is checked by a separate smoke run.
+
+fn usa_blank_rom(size: u64) -> Vec<u8> {
+    let rom = Vec.new<u8>()
+    for _ in 0..size {
+        rom.push(0)
+    }
+    rom
+}
+
+fn usa_poke_str(mut rom: Vec<u8>, at: u64, text: str) {
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        rom[at + i] = bytes[i]
+    }
+}
+
+fn usa_poke_u32(mut rom: Vec<u8>, at: u64, v: u64) {
+    rom[at] = (v & 255).to_u8()
+    rom[at + 1] = ((v >> 8) & 255).to_u8()
+    rom[at + 2] = ((v >> 16) & 255).to_u8()
+    rom[at + 3] = ((v >> 24) & 255).to_u8()
+}
+
+test "usa layout: blank and short images are not the retail layout" {
+    let empty = std.bytes.Bytes.new()
+    assert !has_usa_coop_layout(empty.view_of())
+    assert !is_usa_debug_rom(empty.view_of())
+    let short = usa_blank_rom(4 * 1024 * 1024)
+    assert !has_usa_coop_layout(short.view_of())
+}
+
+test "usa layout: the debug byte must be the retail or Debug value" {
+    let rom = usa_blank_rom(8 * 1024 * 1024)
+    rom[485934] = 0xA4
+    assert !has_usa_coop_layout(rom.view_of())
+    rom[485934] = 0xA3
+    // The right debug byte alone is not enough: the region digests differ.
+    assert !has_usa_coop_layout(rom.view_of())
+    assert !is_usa_debug_rom(rom.view_of())
+    rom[485934] = 0xA5
+    assert !has_usa_coop_layout(rom.view_of())
+}
+
+test "usa layout: classification order ends at a USA romhack" {
+    let rom = usa_blank_rom(8 * 1024 * 1024)
+    usa_poke_str(mut rom, 0xAC, "AMTE")
+    usa_poke_str(mut rom, 0x582200, "MetroidEpisode4A")
+    usa_poke_u32(mut rom, 0x58225C, 0x02038200)
+    usa_poke_u32(mut rom, 0x582260, 0x0203A600)
+    usa_poke_u32(mut rom, 0x582264, 0x0203CA00)
+    usa_poke_u32(mut rom, 0x582268, 0x02039400)
+    usa_poke_u32(mut rom, 0x074DA4, 0x08001000)
+    assert verify_usa_hack(rom.view_of())
+    assert alternate_rom_kind(rom.view_of()) == KIND_USA_HACK
+    // Not a hack once the header text is wrong, and not a layout either.
+    usa_poke_str(mut rom, 0x582200, "MetroidEpisode4B")
+    assert alternate_rom_kind(rom.view_of()) == KIND_NONE
+}

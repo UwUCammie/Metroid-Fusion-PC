@@ -1,0 +1,235 @@
+namespace mf.core
+
+// Non-ALU, non-transfer instruction executors: 32-bit multiply, multiply long,
+// SWP/SWPB, MRS and MSR.
+//
+// Port of arm-recomp-core's profiles/armv4t_gba/interpreter.cpp lines 809-1018.
+// Register operands are read through Cpu.reg (pipeline PC for R15) and every
+// result is written raw, matching the C++ write to cpu.R[index].
+
+// Set only N and Z from a 64-bit result split as (hi, lo); C and V are left
+// untouched. Equivalent to C++ cpsr.set_nz((sum >> 63) & 1, sum == 0).
+fn misc_set_nz64(mut cpu: Cpu, hi: u32, lo: u32) {
+    let result = if hi != 0 { hi } else if lo == 0 { 0 } else { 1 }
+    let next = cpu.cpsr().with_nz_result(result)
+    cpu.set_cpsr(next)
+}
+
+// Magnitude of a 32-bit value viewed as signed, in u64 (handles -2^31).
+fn misc_mag32(v: u32) -> u64 {
+    if (v & 0x80000000) != 0 {
+        return ((v ^ 0xFFFFFFFF).to_u64() + 1) & 0xFFFFFFFFu64
+    }
+    v.to_u64()
+}
+
+// Signed 32x32 -> 64-bit product as its unsigned bit pattern. Uses
+// magnitudes and a 64-bit two's complement negate so no i64 conversion is
+// needed; the product is at most 2^62 in magnitude.
+fn misc_signed_product(rm: u32, rs: u32) -> u64 {
+    let prod = misc_mag32(rm) * misc_mag32(rs)
+    let negative = ((rm ^ rs) & 0x80000000) != 0
+    if negative && prod != 0 {
+        return (prod ^ 0xFFFFFFFFFFFFFFFFu64) + 1
+    }
+    prod
+}
+
+// 64-bit modular sum of (a_hi:a_lo) + (b_hi:b_lo) with a hand-propagated
+// carry, returned packed as (sum_hi << 32) | sum_lo.
+fn misc_add64(a_hi: u32, a_lo: u32, b_hi: u32, b_lo: u32) -> u64 {
+    let lo_sum = a_lo.to_u64() + b_lo.to_u64()
+    let lo = (lo_sum & 0xFFFFFFFFu64).to_u32()
+    let carry = if lo_sum > 0xFFFFFFFFu64 { 1 } else { 0 }
+    let hi_sum = a_hi.to_u64() + b_hi.to_u64() + carry
+    let hi = (hi_sum & 0xFFFFFFFFu64).to_u32()
+    (hi.to_u64() << 32) | lo.to_u64()
+}
+
+// MUL / MLA. Returns the multiplier wait cycles (extra_cycles).
+pub fn exec_multiply(mut cpu: Cpu, i: Instr) -> u64 {
+    let op = i.op()
+    if op is .Mul {
+        // The C++ wait operand picks rs in ARM state, rm in Thumb state.
+        let wait_operand = if i.is_thumb() {
+            cpu.reg(i.rm(), i)
+        } else {
+            cpu.reg(i.rs(), i)
+        }
+        let extra = mul_wait_cycles(wait_operand, .Signed, 0)
+        let prod = cpu.reg(i.rm(), i).to_u64() * cpu.reg(i.rs(), i).to_u64()
+        let r = (prod & 0xFFFFFFFFu64).to_u32()
+        cpu.set_raw_reg(i.rd().to_u64(), r)
+        if i.set_flags() {
+            let next = cpu.cpsr().with_nz_result(r)
+            cpu.set_cpsr(next)
+        }
+        return extra
+    }
+    if op is .Mla {
+        let extra = mul_wait_cycles(cpu.reg(i.rs(), i), .Signed, 1)
+        // (2^32-1)^2 + (2^32-1) = 2^64 - 2^32: the full sum fits in u64.
+        let sum = cpu.reg(i.rm(), i).to_u64() * cpu.reg(i.rs(), i).to_u64() +
+                  cpu.reg(i.rn(), i).to_u64()
+        let r = (sum & 0xFFFFFFFFu64).to_u32()
+        cpu.set_raw_reg(i.rd().to_u64(), r)
+        if i.set_flags() {
+            let next = cpu.cpsr().with_nz_result(r)
+            cpu.set_cpsr(next)
+        }
+        return extra
+    }
+    0
+}
+
+// UMULL / UMLAL / SMULL / SMLAL. The 64-bit result is split low word to Rn
+// and high word to Rd. Returns the multiplier wait cycles (extra_cycles).
+pub fn exec_multiply_long(mut cpu: Cpu, i: Instr) -> u64 {
+    let op = i.op()
+    let rm = cpu.reg(i.rm(), i)
+    let rs = cpu.reg(i.rs(), i)
+    if op is .Umull {
+        let extra = mul_wait_cycles(rs, .Unsigned, 1)
+        let prod = rm.to_u64() * rs.to_u64()
+        let lo = (prod & 0xFFFFFFFFu64).to_u32()
+        let hi = (prod >> 32).to_u32()
+        cpu.set_raw_reg(i.rn().to_u64(), lo)
+        cpu.set_raw_reg(i.rd().to_u64(), hi)
+        if i.set_flags() {
+            misc_set_nz64(mut cpu, hi, lo)
+        }
+        return extra
+    }
+    if op is .Umlal {
+        let extra = mul_wait_cycles(rs, .Unsigned, 2)
+        let prod = rm.to_u64() * rs.to_u64()
+        let acc_hi = cpu.reg(i.rd(), i)
+        let acc_lo = cpu.reg(i.rn(), i)
+        let sum = misc_add64(acc_hi, acc_lo, (prod >> 32).to_u32(), (prod & 0xFFFFFFFFu64).to_u32())
+        let lo = (sum & 0xFFFFFFFFu64).to_u32()
+        let hi = (sum >> 32).to_u32()
+        cpu.set_raw_reg(i.rn().to_u64(), lo)
+        cpu.set_raw_reg(i.rd().to_u64(), hi)
+        if i.set_flags() {
+            misc_set_nz64(mut cpu, hi, lo)
+        }
+        return extra
+    }
+    if op is .Smull {
+        let extra = mul_wait_cycles(rs, .Signed, 1)
+        let prod = misc_signed_product(rm, rs)
+        let lo = (prod & 0xFFFFFFFFu64).to_u32()
+        let hi = (prod >> 32).to_u32()
+        cpu.set_raw_reg(i.rn().to_u64(), lo)
+        cpu.set_raw_reg(i.rd().to_u64(), hi)
+        if i.set_flags() {
+            misc_set_nz64(mut cpu, hi, lo)
+        }
+        return extra
+    }
+    if op is .Smlal {
+        let extra = mul_wait_cycles(rs, .Signed, 2)
+        let prod = misc_signed_product(rm, rs)
+        let acc_hi = cpu.reg(i.rd(), i)
+        let acc_lo = cpu.reg(i.rn(), i)
+        let sum = misc_add64(acc_hi, acc_lo, (prod >> 32).to_u32(), (prod & 0xFFFFFFFFu64).to_u32())
+        let lo = (sum & 0xFFFFFFFFu64).to_u32()
+        let hi = (sum >> 32).to_u32()
+        cpu.set_raw_reg(i.rn().to_u64(), lo)
+        cpu.set_raw_reg(i.rd().to_u64(), hi)
+        if i.set_flags() {
+            misc_set_nz64(mut cpu, hi, lo)
+        }
+        return extra
+    }
+    0
+}
+
+// SWP / SWPB. SWP accesses the aligned word containing the address and
+// rotates the loaded word right by (addr & 3) * 8 bits, reproducing the
+// ARM7TDMI unaligned-swap behaviour in the reference.
+pub fn exec_swap(mut cpu: Cpu, mut bus: Bus, i: Instr) {
+    if i.op() is .Swp {
+        let addr = cpu.reg(i.rn(), i)
+        let aligned = addr & 0xFFFFFFFC
+        let orig = bus.read32(aligned)
+        let rot = (addr & 3) * 8
+        let rotated = if rot == 0 { orig } else { (orig >> rot) | (orig << (32 - rot)) }
+        let rm_val = cpu.reg(i.rm(), i)
+        bus.write32(aligned, rm_val)
+        cpu.set_raw_reg(i.rd().to_u64(), rotated)
+        return
+    }
+    if i.op() is .Swpb {
+        let addr = cpu.reg(i.rn(), i)
+        let orig = bus.read8(addr)
+        let rm_val = cpu.reg(i.rm(), i)
+        bus.write8(addr, (rm_val & 0xFF).to_u8())
+        cpu.set_raw_reg(i.rd().to_u64(), orig.to_u32())
+    }
+}
+
+// MRS: read CPSR or the current mode's banked SPSR into Rd.
+pub fn exec_mrs(mut cpu: Cpu, i: Instr) {
+    if i.psr().spsr() {
+        let bank = cpu_bank_of(cpu.cpsr().mode())
+        let value = cpu.banked_spsr(bank)
+        cpu.set_raw_reg(i.rd().to_u64(), value)
+        return
+    }
+    let value = cpu.cpsr().word()
+    cpu.set_raw_reg(i.rd().to_u64(), value)
+}
+
+// MSR: write a byte-masked source into CPSR or SPSR. CPSR writes update the
+// THUMB flag and, on a mode change to a different bank, save/restore R13/R14
+// and swap the FIQ R8-R12 bank.
+pub fn exec_msr(mut cpu: Cpu, i: Instr) {
+    let op2 = i.op2()
+    let src = if op2.is_imm() {
+        op2.imm_value()
+    } else {
+        cpu.reg(op2.shift_rm(), i)
+    }
+    let byte_mask: u32 = 0
+    let mask = i.psr().mask()
+    if (mask & 1) != 0 { byte_mask |= 0x000000FF }
+    if (mask & 2) != 0 { byte_mask |= 0x0000FF00 }
+    if (mask & 4) != 0 { byte_mask |= 0x00FF0000 }
+    if (mask & 8) != 0 { byte_mask |= 0xFF000000 }
+
+    if i.psr().spsr() {
+        let bank = cpu_bank_of(cpu.cpsr().mode())
+        let old = cpu.banked_spsr(bank)
+        let newv = (old & (byte_mask ^ 0xFFFFFFFF)) | (src & byte_mask)
+        cpu.set_banked_spsr(bank, newv)
+        return
+    }
+
+    // The control byte is writable only in privileged modes (anything other
+    // than User).
+    let privileged = cpu.cpsr().mode() != MODE_USER
+    if !privileged {
+        byte_mask &= 0xFF000000
+    }
+    let old = cpu.cpsr().word()
+    let newv = (old & (byte_mask ^ 0xFFFFFFFF)) | (src & byte_mask)
+    let old_mode = cpu.cpsr().mode()
+    let new_mode = (newv & 0x1F).to_u8()
+    cpu.set_cpsr(Cpsr.from_word(newv))
+    if old_mode != new_mode {
+        let old_bank = cpu_bank_of(old_mode)
+        let new_bank = cpu_bank_of(new_mode)
+        if old_bank != new_bank {
+            let sp = cpu.raw_reg(13)
+            let lr = cpu.raw_reg(14)
+            cpu.set_banked_sp(old_bank, sp)
+            cpu.set_banked_lr(old_bank, lr)
+            let new_sp = cpu.banked_sp(new_bank)
+            let new_lr = cpu.banked_lr(new_bank)
+            cpu.set_raw_reg(13, new_sp)
+            cpu.set_raw_reg(14, new_lr)
+            cpu.swap_r8_12(old_mode, new_mode)
+        }
+    }
+}

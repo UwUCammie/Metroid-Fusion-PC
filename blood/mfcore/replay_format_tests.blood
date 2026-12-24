@@ -1,0 +1,221 @@
+namespace mf.core
+
+// Parity tests for replay_format.blood against the MFR1 checkpoint reader and
+// writer in src/mf_replay.cpp.
+
+test "replay: header and empty checkpoint" {
+    let r = Replay.new()
+    let bytes = encode(r)
+    assert bytes.len() == 8
+    assert bytes[0] == 77
+    assert bytes[1] == 70
+    assert bytes[2] == 82
+    assert bytes[3] == 49
+    assert bytes[4] == 2
+    assert bytes[5] == 0
+    assert bytes[6] == 0
+    assert bytes[7] == 0
+    let back = decode(bytes.view_of())?
+    assert !back.is_beaten()
+    assert back.sample_count() == 0
+    assert back.map_event_count() == 0
+    assert back.item_event_count() == 0
+    assert encode(back) == bytes
+}
+
+test "replay: record layout matches the C++ writer byte for byte" {
+    let r = Replay.new()
+    r.set_beaten(true)
+    r.add_sample(Sample.new(0x3F800000, 2, 7, true, 0x41200000, 0xC1200000))
+    r.add_map_event(MapEvent.new(0x3F800000, 1, 33, 5))
+    r.add_item_event(ItemEvent.new(0x40000000, 3, 0x3F800000, 0x40000000, "Missile Tank"))
+    let bytes = encode(r)
+    assert bytes.len() == 63
+    assert bytes[8] == 66   // 'B'
+    assert bytes[9] == 83   // 'S'
+    assert bytes[10] == 0
+    assert bytes[11] == 0
+    assert bytes[12] == 128
+    assert bytes[13] == 63
+    assert bytes[14] == 2   // area
+    assert bytes[15] == 7   // room
+    assert bytes[16] == 1   // brk
+    assert bytes[17] == 0   // pad
+    assert bytes[18] == 0
+    assert bytes[19] == 0
+    assert bytes[20] == 32
+    assert bytes[21] == 65
+    assert bytes[22] == 0
+    assert bytes[23] == 0
+    assert bytes[24] == 32
+    assert bytes[25] == 193
+    assert bytes[26] == 68  // 'D'
+    assert bytes[31] == 1   // area
+    assert bytes[32] == 33  // index low
+    assert bytes[33] == 0
+    assert bytes[34] == 5   // value low
+    assert bytes[35] == 0
+    assert bytes[36] == 73  // 'I'
+    assert bytes[41] == 3   // area
+    assert bytes[50] == 12  // name length
+    assert bytes[51] == 77  // 'M'
+    assert bytes[62] == 107 // 'k'
+}
+
+test "replay: round trip keeps every field" {
+    let r = Replay.new()
+    r.set_beaten(true)
+    r.add_sample(Sample.new(0xDEADBEEF, 0, 1, false, 0x80000000, 0x7F800000))
+    r.add_sample(Sample.new(0x00000000, 6, 255, true, 0x3F000000, 0xBF000000))
+    r.add_map_event(MapEvent.new(0x12345678, 5, 1023, 65535))
+    r.add_item_event(ItemEvent.new(0xCAFEBABE, 4, 0x40490FDB, 0xC0490FDB, "Energy Tank"))
+    let bytes = encode(r)
+    let back = decode(bytes.view_of())?
+    assert back.is_beaten()
+    assert back.sample_count() == 2
+    if back.sample(0) is .Some(s) {
+        assert s.t() == 0xDEADBEEF
+        assert s.area() == 0
+        assert s.room() == 1
+        assert !s.is_break()
+        assert s.mx() == 0x80000000
+        assert s.my() == 0x7F800000
+    } else {
+        assert false
+    }
+    if back.sample(1) is .Some(s) {
+        assert s.area() == 6
+        assert s.room() == 255
+        assert s.is_break()
+    } else {
+        assert false
+    }
+    if back.map_event(0) is .Some(e) {
+        assert e.t() == 0x12345678
+        assert e.area() == 5
+        assert e.index() == 1023
+        assert e.value() == 65535
+    } else {
+        assert false
+    }
+    if back.item_event(0) is .Some(e) {
+        assert e.t() == 0xCAFEBABE
+        assert e.area() == 4
+        assert e.mx() == 0x40490FDB
+        assert e.my() == 0xC0490FDB
+        assert e.name() == "Energy Tank"
+    } else {
+        assert false
+    }
+    assert encode(back) == bytes
+}
+
+test "replay: item names are capped at 255 bytes" {
+    let r = Replay.new()
+    let long = std.text.repeat("x", 300)
+    r.add_item_event(ItemEvent.new(1, 0, 0, 0, long))
+    let bytes = encode(r)
+    // 8 header + 15 fixed record bytes + 255 name bytes
+    assert bytes.len() == 278
+    assert bytes[8 + 14] == 255
+    let back = decode(bytes.view_of())?
+    if back.item_event(0) is .Some(e) {
+        assert e.name().len() == 255
+    } else {
+        assert false
+    }
+    assert encode(back) == bytes
+}
+
+test "replay: v1 header and M minimap snapshots become t=0 map events" {
+    let bytes = Vec.new<u8>()
+    bytes.push(77)
+    bytes.push(70)
+    bytes.push(82)
+    bytes.push(49)
+    bytes.push(1)
+    bytes.push(0)
+    bytes.push(0)
+    bytes.push(0)
+    bytes.push(77)  // 'M'
+    bytes.push(4)   // area
+    for i in 0..1024 {
+        if i == 10 {
+            bytes.push(0x34)
+            bytes.push(0x12)
+        } else {
+            bytes.push(0xA0)
+            bytes.push(0)
+        }
+    }
+    let back = decode(bytes.view_of())?
+    assert back.map_event_count() == 1
+    if back.map_event(0) is .Some(e) {
+        assert e.t() == 0
+        assert e.area() == 4
+        assert e.index() == 10
+        assert e.value() == 0x1234
+    } else {
+        assert false
+    }
+}
+
+test "replay: v2 header is accepted and unknown versions are not" {
+    let v2 = Vec.new<u8>()
+    v2.push(77)
+    v2.push(70)
+    v2.push(82)
+    v2.push(49)
+    v2.push(2)
+    v2.push(0)
+    v2.push(0)
+    v2.push(0)
+    assert replay_accepts(v2.view_of())
+    v2[4] = 3
+    assert !replay_accepts(v2.view_of())
+    let v0 = Vec.new<u8>()
+    v0.push(77)
+    v0.push(70)
+    v0.push(82)
+    v0.push(49)
+    v0.push(0)
+    v0.push(0)
+    v0.push(0)
+    v0.push(0)
+    assert !replay_accepts(v0.view_of())
+}
+
+test "replay: malformed input is rejected" {
+    let empty = Vec.new<u8>()
+    assert !replay_accepts(empty.view_of())
+    let bad_magic = encode(Replay.new())
+    bad_magic[0] = 88
+    assert !replay_accepts(bad_magic.view_of())
+    let short = Vec.new<u8>()
+    for b in [77u8, 70, 82, 49, 2, 0, 0, 0, 83, 1, 2, 3] {
+        short.push(b)
+    }
+    assert !replay_accepts(short.view_of())
+    let unknown_tag = encode(Replay.new())
+    unknown_tag.push(90)  // 'Z'
+    assert !replay_accepts(unknown_tag.view_of())
+
+    let bad_area = Replay.new()
+    bad_area.add_sample(Sample.new(0, 7, 0, false, 0, 0))
+    assert !replay_accepts(encode(bad_area).view_of())
+    let bad_map_area = Replay.new()
+    bad_map_area.add_map_event(MapEvent.new(0, 7, 0, 0))
+    assert !replay_accepts(encode(bad_map_area).view_of())
+    let bad_map_index = Replay.new()
+    bad_map_index.add_map_event(MapEvent.new(0, 0, 1024, 0))
+    assert !replay_accepts(encode(bad_map_index).view_of())
+    let bad_item_area = Replay.new()
+    bad_item_area.add_item_event(ItemEvent.new(0, 7, 0, 0, "x"))
+    assert !replay_accepts(encode(bad_item_area).view_of())
+
+    // An item record whose name runs past the end of the file.
+    let cut_name = Replay.new()
+    cut_name.add_item_event(ItemEvent.new(0, 0, 0, 0, "Missile Tank"))
+    let cut_bytes = encode(cut_name)
+    assert !replay_accepts(cut_bytes.view_of()[0..(cut_bytes.len() - 3)])
+}

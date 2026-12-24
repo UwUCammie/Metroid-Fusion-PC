@@ -1,0 +1,70 @@
+namespace mf.core
+
+// Retail USA cartridge layout detection and the co-op ROM kind.
+//
+// Port of mf_has_usa_coop_layout / mf_is_usa_debug_rom (src/mf_solo.cpp) and
+// verify_alternate_rom (src/mf_coop.cpp): the same region SHA-1 fingerprints,
+// debug byte, padded-dump rule and classification order.
+
+pub const USA_ROM_SIZE: u64 = 8388608
+pub const DEBUG_OFFSET: u64 = 485934
+pub const ORIGINAL_DEBUG_BYTE: u8 = 0xA5
+pub const DEBUG_PATCH_BYTE: u8 = 0xA3
+
+// The values mf_coop.cpp's verify_alternate_rom returns.
+pub const KIND_NONE: u8 = 0
+pub const KIND_MARS: u8 = 1
+pub const KIND_DEBUG: u8 = 2
+pub const KIND_USA_LAYOUT: u8 = 3
+pub const KIND_USA_HACK: u8 = 4
+
+struct RomRegion {
+    first: u64,
+    end: u64,
+    digest: str,
+}
+
+const REGIONS: Vec<RomRegion> = [
+    RomRegion { first: 0, end: 160, digest: "0314f33ffa0b05fa65086ce8efa2065a8c2c4254" },
+    RomRegion { first: 172, end: 189, digest: "5dcb88be2fb7f7320d8c3b628e2d5c9538d17bbc" },
+    RomRegion { first: 190, end: 485934, digest: "af459f83611ed00bb26b55501772214476b01ee8" },
+    RomRegion { first: 485935, end: 8388608, digest: "91d07cb8d1c91c38c9e5a462c6fc9eaae68bd657" },
+]
+
+// The retail USA game code, a Debug-patched image, or a dump padded to a
+// larger size with one byte value.
+pub fn has_usa_coop_layout(rom: [u8]) -> bool {
+    if rom.len() < USA_ROM_SIZE || rom.len() > MAX_ROM_SIZE { return false }
+    let debug = rom[DEBUG_OFFSET]
+    if debug != ORIGINAL_DEBUG_BYTE && debug != DEBUG_PATCH_BYTE { return false }
+    if rom.len() > USA_ROM_SIZE {
+        let padding = rom[USA_ROM_SIZE]
+        if padding != 0 && padding != 0xFF { return false }
+        for i in USA_ROM_SIZE..rom.len() {
+            if rom[i] != padding { return false }
+        }
+    }
+    for i in 0..REGIONS.len() {
+        let area = REGIONS[i]
+        if sha1_hex(rom[area.first..area.end]) != area.digest { return false }
+    }
+    true
+}
+
+pub fn is_usa_debug_rom(rom: [u8]) -> bool {
+    has_usa_coop_layout(rom) && rom[DEBUG_OFFSET] == DEBUG_PATCH_BYTE
+}
+
+// verify_alternate_rom's order: MARS randomizer, then the USA layout (retail,
+// padded retail or Debug), then a USA romhack; 0 when unsupported.
+pub fn alternate_rom_kind(rom: [u8]) -> u8 {
+    if verify_mars_rom(rom) { return KIND_MARS }
+    if has_usa_coop_layout(rom) {
+        if is_usa_debug_rom(rom) { return KIND_DEBUG }
+        return KIND_USA_LAYOUT
+    }
+    if verify_usa_hack(rom) { return KIND_USA_HACK }
+    KIND_NONE
+}
+
+const MAX_ROM_SIZE: u64 = 32 * 1024 * 1024

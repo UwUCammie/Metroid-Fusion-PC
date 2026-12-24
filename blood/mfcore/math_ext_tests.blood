@@ -1,0 +1,273 @@
+namespace mf.core
+
+// Tests for math_ext.blood: double-precision sin/cos/exp2.
+// Reference values were generated with Python's math.sin/math.cos/math.exp2
+// on the same f64 inputs.
+
+fn mx_abs(v: f64) -> f64 {
+    if v < 0.0 { -v } else { v }
+}
+
+fn mx_close(a: f64, b: f64, tol: f64) -> bool {
+    mx_abs(a - b) <= tol
+}
+
+fn mx_rel_close(a: f64, b: f64, tol: f64) -> bool {
+    mx_abs(a - b) <= tol * mx_abs(b)
+}
+
+test "math ext: sin and cos at special angles" {
+    let tol: f64 = 1e-12
+    let pi: f64 = 3.141592653589793
+    // 0
+    assert mx_close(sin_f64(0.0), 0.0, tol)
+    assert mx_close(cos_f64(0.0), 1.0, tol)
+    // pi/2
+    assert mx_close(sin_f64(pi / 2.0), 1.0, tol)
+    assert mx_close(cos_f64(pi / 2.0), 6.123233995736766e-17, tol)
+    // pi
+    assert mx_close(sin_f64(pi), 1.2246467991473532e-16, tol)
+    assert mx_close(cos_f64(pi), -1.0, tol)
+    // 3pi/2
+    assert mx_close(sin_f64(3.0 * pi / 2.0), -1.0, tol)
+    assert mx_close(cos_f64(3.0 * pi / 2.0), -1.8369701987210297e-16, tol)
+    // 2pi
+    assert mx_close(sin_f64(2.0 * pi), -2.4492935982947064e-16, tol)
+    assert mx_close(cos_f64(2.0 * pi), 1.0, tol)
+    // -pi/2
+    assert mx_close(sin_f64(-pi / 2.0), -1.0, tol)
+    assert mx_close(cos_f64(-pi / 2.0), 6.123233995736766e-17, tol)
+    // pi/4
+    assert mx_close(sin_f64(pi / 4.0), 0.7071067811865476, tol)
+    assert mx_close(cos_f64(pi / 4.0), 0.7071067811865476, tol)
+    // pi/6
+    assert mx_close(sin_f64(pi / 6.0), 0.49999999999999994, tol)
+    assert mx_close(cos_f64(pi / 6.0), 0.8660254037844387, tol)
+}
+
+test "math ext: sin is odd and cos is even" {
+    let xs: [f64; 10] = [0.1, 0.5, 1.0, 1.7, 2.5, 3.0, 4.2, 10.0, 100.0, 1234.5]
+    for i in 0..xs.len() {
+        let x = xs[i]
+        assert mx_close(sin_f64(-x), -sin_f64(x), 1e-15)
+        assert mx_close(cos_f64(-x), cos_f64(x), 1e-15)
+    }
+}
+
+test "math ext: sin and cos are 2pi periodic" {
+    let two_pi: f64 = 6.283185307179586
+    let xs: [f64; 8] = [0.0, 0.3, 1.0, 2.5, 4.0, -1.7, 10.0, 100.0]
+    for i in 0..xs.len() {
+        let x = xs[i]
+        assert mx_close(sin_f64(x + two_pi), sin_f64(x), 1e-13)
+        assert mx_close(cos_f64(x + two_pi), cos_f64(x), 1e-13)
+    }
+}
+
+test "math ext: pythagorean identity" {
+    let xs: [f64; 14] = [0.0, 0.3, 0.7, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 10.0, -2.3, 100.0, 12345.678]
+    for i in 0..xs.len() {
+        let x = xs[i]
+        let s = sin_f64(x)
+        let c = cos_f64(x)
+        assert mx_close(s * s + c * c, 1.0, 1e-14)
+    }
+}
+
+test "math ext: exp2 known values" {
+    let tol: f64 = 1e-12
+    assert mx_rel_close(exp2_f64(0.0), 1.0, tol)
+    assert mx_rel_close(exp2_f64(1.0), 2.0, tol)
+    assert mx_rel_close(exp2_f64(-1.0), 0.5, tol)
+    assert mx_rel_close(exp2_f64(3.5), 11.313708498984761, tol)
+    assert mx_rel_close(exp2_f64(-2.25), 0.21022410381342865, tol)
+    assert mx_rel_close(exp2_f64(10.0), 1024.0, tol)
+    assert mx_rel_close(exp2_f64(-10.0), 0.0009765625, tol)
+    // Half steps and one equal-tempered semitone.
+    assert mx_rel_close(exp2_f64(0.5), 1.4142135623730951, tol)
+    assert mx_rel_close(exp2_f64(-0.5), 0.7071067811865476, tol)
+    assert mx_rel_close(exp2_f64(1.0 / 12.0), 1.0594630943592953, tol)
+    assert mx_rel_close(exp2_f64(-1.0 / 12.0), 0.9438743126816935, tol)
+    // Integer powers of two are exact.
+    assert exp2_f64(0.0) == 1.0
+    assert exp2_f64(1.0) == 2.0
+    assert exp2_f64(-1.0) == 0.5
+    assert exp2_f64(10.0) == 1024.0
+    assert exp2_f64(-10.0) == 0.0009765625
+}
+
+test "math ext: exp2 MIDI key-to-period values" {
+    let tol: f64 = 1e-12
+    // BIOS formula: period = 440 / 2^((180 - key - fine/256) / 12).
+    let keys: [i64; 8] = [0, 12, 21, 60, 69, 69, 127, 81]
+    let fines: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 128.0, 255.0, 0.0]
+    let expected: [f64; 8] = [
+        32768.0,
+        16384.0,
+        9741.98468610229,
+        1024.0,
+        608.8740428813932,
+        591.540580798604,
+        20.16328580485497,
+        304.4370214406966,
+    ]
+    for i in 0..keys.len() {
+        let x = (180.0 - keys[i].to_f64() - fines[i] / 256.0) / 12.0
+        assert mx_rel_close(exp2_f64(x), expected[i], tol)
+    }
+    // A4 (key 69, fine 0): exponent 9.25 -> 608.874..., and 440 / that is
+    // the BIOS period for A4.
+    let a4_exp = (180.0 - 69.0) / 12.0
+    assert mx_rel_close(exp2_f64(a4_exp), 608.8740428813932, tol)
+    let a4_period: f64 = 440.0 / exp2_f64(a4_exp)
+    assert mx_rel_close(a4_period, 0.7226453568586609, tol)
+    // One semitone up (key 68) is 2^(1/12) times key 69.
+    let semitone: f64 = exp2_f64(1.0 / 12.0)
+    let up: f64 = exp2_f64((180.0 - 68.0) / 12.0) / exp2_f64((180.0 - 69.0) / 12.0)
+    assert mx_rel_close(up, semitone, tol)
+    // An octave down (key 81) is twice the period of key 69.
+    let octave: f64 = exp2_f64((180.0 - 69.0) / 12.0) / exp2_f64((180.0 - 81.0) / 12.0)
+    assert mx_rel_close(octave, 2.0, tol)
+}
+
+test "math ext: exp2 edge and saturation" {
+    assert exp2_f64(1023.0) == 8.98846567431158e307
+    assert mx_rel_close(exp2_f64(1023.5), 1.2711610061536464e308, 1e-12)
+    assert mx_rel_close(exp2_f64(1023.9), 1.6773070034857416e308, 1e-12)
+    assert std.f64.is_infinite(exp2_f64(1024.0))
+    assert exp2_f64(1024.0) > 0.0
+    assert std.f64.is_infinite(exp2_f64(1e300))
+    assert std.f64.is_infinite(exp2_f64(std.f64.INFINITY))
+    assert exp2_f64(-1074.0) == 4.9406564584124654e-324
+    assert exp2_f64(-1074.0) > 0.0
+    assert exp2_f64(-1075.0) == 0.0
+    assert exp2_f64(-1075.5) == 0.0
+    assert exp2_f64(-1e300) == 0.0
+    assert exp2_f64(std.f64.NEG_INFINITY) == 0.0
+    assert std.f64.is_nan(exp2_f64(std.f64.NAN))
+}
+
+test "math ext: sin and cos non-finite and huge arguments" {
+    assert std.f64.is_nan(sin_f64(std.f64.NAN))
+    assert std.f64.is_nan(cos_f64(std.f64.NAN))
+    assert std.f64.is_nan(sin_f64(std.f64.INFINITY))
+    assert std.f64.is_nan(cos_f64(std.f64.INFINITY))
+    assert std.f64.is_nan(sin_f64(std.f64.NEG_INFINITY))
+    assert std.f64.is_nan(cos_f64(std.f64.NEG_INFINITY))
+    assert std.f64.is_nan(sin_f64(1e300))
+    assert std.f64.is_nan(cos_f64(-1e300))
+    assert std.f64.is_nan(sin_f64(4503599627370496.0))
+    assert std.f64.is_nan(cos_f64(-4503599627370496.0))
+    // Just below the reduction limit the result is still finite and bounded.
+    let big: f64 = 4503599627370494.0
+    let s = sin_f64(big)
+    let c = cos_f64(big)
+    assert s >= -1.0 && s <= 1.0
+    assert c >= -1.0 && c <= 1.0
+    assert mx_close(s * s + c * c, 1.0, 1e-14)
+    // Signed zero.
+    assert sin_f64(0.0) == 0.0
+    assert sin_f64(-0.0) == 0.0
+    assert cos_f64(-0.0) == 1.0
+}
+
+test "math ext: sin and cos accuracy against references" {
+    let table: [(f64, f64, f64); 49] = [
+        (0.1, 0.09983341664682815, 0.9950041652780258),
+        (0.25, 0.24740395925452294, 0.9689124217106447),
+        (0.5, 0.479425538604203, 0.8775825618903728),
+        (0.75, 0.6816387600233341, 0.7316888688738209),
+        (1.0, 0.8414709848078965, 0.5403023058681398),
+        (1.25, 0.9489846193555862, 0.3153223623952687),
+        (1.5, 0.9974949866040544, 0.0707372016677029),
+        (1.75, 0.9839859468739369, -0.17824605564949209),
+        (2.0, 0.9092974268256817, -0.4161468365471424),
+        (2.25, 0.7780731968879212, -0.6281736227227391),
+        (2.5, 0.5984721441039564, -0.8011436155469337),
+        (2.75, 0.3816609920523317, -0.9243023786324636),
+        (3.0, 0.1411200080598672, -0.9899924966004454),
+        (3.25, -0.10819513453010837, -0.9941296760805463),
+        (3.5, -0.35078322768961984, -0.9364566872907963),
+        (4.0, -0.7568024953079282, -0.6536436208636119),
+        (4.5, -0.977530117665097, -0.2107957994307797),
+        (5.0, -0.9589242746631385, 0.28366218546322625),
+        (5.5, -0.7055403255703919, 0.70866977429126),
+        (6.0, -0.27941549819892586, 0.960170286650366),
+        (7.0, 0.6569865987187891, 0.7539022543433046),
+        (8.0, 0.9893582466233818, -0.14550003380861354),
+        (9.0, 0.4121184852417566, -0.9111302618846769),
+        (10.0, -0.5440211108893698, -0.8390715290764524),
+        (12.0, -0.5365729180004349, 0.8438539587324921),
+        (15.0, 0.6502878401571168, -0.7596879128588213),
+        (20.0, 0.9129452507276277, 0.40808206181339196),
+        (30.0, -0.9880316240928618, 0.15425144988758405),
+        (50.0, -0.26237485370392877, 0.9649660284921133),
+        (100.0, -0.5063656411097588, 0.8623188722876839),
+        (250.0, -0.9705280195418053, 0.24098830528525864),
+        (1000.0, 0.8268795405320025, 0.5623790762907029),
+        (12345.678, -0.7040813137533816, 0.7101193587160628),
+        (-0.1, -0.09983341664682815, 0.9950041652780258),
+        (-0.5, -0.479425538604203, 0.8775825618903728),
+        (-1.0, -0.8414709848078965, 0.5403023058681398),
+        (-1.5, -0.9974949866040544, 0.0707372016677029),
+        (-2.0, -0.9092974268256817, -0.4161468365471424),
+        (-2.5, -0.5984721441039564, -0.8011436155469337),
+        (-3.0, -0.1411200080598672, -0.9899924966004454),
+        (-4.0, 0.7568024953079282, -0.6536436208636119),
+        (-5.0, 0.9589242746631385, 0.28366218546322625),
+        (-7.0, -0.6569865987187891, 0.7539022543433046),
+        (-10.0, 0.5440211108893698, -0.8390715290764524),
+        (-20.0, -0.9129452507276277, 0.40808206181339196),
+        (-50.0, 0.26237485370392877, 0.9649660284921133),
+        (-100.0, 0.5063656411097588, 0.8623188722876839),
+        (-1000.0, -0.8268795405320025, 0.5623790762907029),
+        (-12345.678, 0.7040813137533816, 0.7101193587160628),
+    ]
+    let max_err: f64 = 0.0
+    for row in table {
+        let es = mx_abs(sin_f64(row.0) - row.1)
+        let ec = mx_abs(cos_f64(row.0) - row.2)
+        if es > max_err { max_err = es }
+        if ec > max_err { max_err = ec }
+    }
+    assert max_err < 1e-14
+}
+
+test "math ext: exp2 accuracy against references" {
+    let table: [(f64, f64); 28] = [
+        (0.0, 1.0),
+        (1.0, 2.0),
+        (-1.0, 0.5),
+        (3.5, 11.313708498984761),
+        (-2.25, 0.21022410381342863),
+        (10.0, 1024.0),
+        (-10.0, 0.0009765625),
+        (0.5, 1.4142135623730951),
+        (-0.5, 0.7071067811865476),
+        (2.0, 4.0),
+        (-2.0, 0.25),
+        (3.0, 8.0),
+        (-3.0, 0.125),
+        (0.08333333333333333, 1.0594630943592953),
+        (-0.08333333333333333, 0.9438743126816935),
+        (9.25, 608.8740428813932),
+        (0.3333333333333333, 1.2599210498948732),
+        (-0.3333333333333333, 0.7937005259840998),
+        (0.1, 1.0717734625362931),
+        (-0.1, 0.9330329915368074),
+        (7.77, 218.27453229259686),
+        (-7.77, 0.004581386520437028),
+        (16.0, 65536.0),
+        (-16.0, 1.52587890625e-05),
+        (100.0, 1.2676506002282294e+30),
+        (-100.0, 7.888609052210118e-31),
+        (500.0, 3.273390607896142e+150),
+        (-500.0, 3.054936363499605e-151),
+    ]
+    let max_rel: f64 = 0.0
+    for row in table {
+        let e = mx_abs(exp2_f64(row.0) - row.1) / mx_abs(row.1)
+        if e > max_rel { max_rel = e }
+    }
+    assert max_rel < 1e-14
+}

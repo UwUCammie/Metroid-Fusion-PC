@@ -1,0 +1,110 @@
+namespace mf.core
+
+// GBA memory map and mirroring.
+//
+// Port of gbarecomp/src/gba/gba_memory.h: the same mem_region bases, sizes,
+// classify() and resolve_offset() masks, so an address decodes to the same
+// backing offset the C++ bus uses. The ROM waitstate slots (0x08/0x0A/0x0C)
+// and the save area (0x0E/0x0F) are part of the map.
+
+pub const BIOS_BASE: u32 = 0x00000000
+pub const EWRAM_BASE: u32 = 0x02000000
+pub const IWRAM_BASE: u32 = 0x03000000
+pub const IO_BASE: u32 = 0x04000000
+pub const PAL_BASE: u32 = 0x05000000
+pub const VRAM_BASE: u32 = 0x06000000
+pub const OAM_BASE: u32 = 0x07000000
+pub const ROM_BASE0: u32 = 0x08000000
+pub const ROM_BASE1: u32 = 0x0A000000
+pub const ROM_BASE2: u32 = 0x0C000000
+pub const SAVE_BASE: u32 = 0x0E000000
+
+pub const BIOS_SIZE: u64 = 16 * 1024
+pub const EWRAM_SIZE: u64 = 256 * 1024
+pub const IWRAM_SIZE: u64 = 32 * 1024
+pub const IO_SIZE: u64 = 0x400
+pub const PAL_SIZE: u64 = 1024
+pub const VRAM_SIZE: u64 = 96 * 1024
+pub const OAM_SIZE: u64 = 1024
+pub const ROM_MAX_SIZE: u64 = 32 * 1024 * 1024
+pub const SAVE_MAX_SIZE: u64 = 128 * 1024
+
+@derive(Copy)
+pub enum Region {
+    Bios,
+    Ewram,
+    Iwram,
+    Io,
+    Pal,
+    Vram,
+    Oam,
+    Rom,
+    Save,
+    OpenBus,
+}
+
+// The top byte selects the mem_region; BIOS also checks the lower address bits.
+pub fn classify(addr: u32) -> Region {
+    let top = addr >> 24
+    if top == 0x00 {
+        if addr.to_u64() < BIOS_SIZE { return .Bios }
+        return .OpenBus
+    }
+    if top == 0x02 { return .Ewram }
+    if top == 0x03 { return .Iwram }
+    if top == 0x04 { return .Io }
+    if top == 0x05 { return .Pal }
+    if top == 0x06 { return .Vram }
+    if top == 0x07 { return .Oam }
+    if top >= 0x08 && top <= 0x0D { return .Rom }
+    if top == 0x0E || top == 0x0F { return .Save }
+    .OpenBus
+}
+
+// The offset into the mem_region's backing storage, after mirroring.
+pub fn resolve_offset(addr: u32, mem_region: Region) -> u64 {
+    if mem_region is .Bios { return (addr - BIOS_BASE).to_u64() }
+    if mem_region is .Ewram { return (addr & 0x0003FFFF).to_u64() }
+    if mem_region is .Iwram { return (addr & 0x00007FFF).to_u64() }
+    if mem_region is .Io { return (addr - IO_BASE).to_u64() }
+    if mem_region is .Pal { return (addr & 0x000003FF).to_u64() }
+    if mem_region is .Vram { return (addr & 0x0001FFFF).to_u64() }
+    if mem_region is .Oam { return (addr & 0x000003FF).to_u64() }
+    if mem_region is .Rom { return (addr & 0x01FFFFFF).to_u64() }
+    if mem_region is .Save { return (addr - SAVE_BASE).to_u64() }
+    0
+}
+
+// Physical size of a mem_region's backing storage.
+pub fn region_size(mem_region: Region) -> u64 {
+    if mem_region is .Bios { return BIOS_SIZE }
+    if mem_region is .Ewram { return EWRAM_SIZE }
+    if mem_region is .Iwram { return IWRAM_SIZE }
+    if mem_region is .Io { return IO_SIZE }
+    if mem_region is .Pal { return PAL_SIZE }
+    if mem_region is .Vram { return VRAM_SIZE }
+    if mem_region is .Oam { return OAM_SIZE }
+    if mem_region is .Rom { return ROM_MAX_SIZE }
+    if mem_region is .Save { return SAVE_MAX_SIZE }
+    0
+}
+
+// Classify and resolve in one step; none for an address with no mem_region.
+pub fn region_offset(addr: u32) -> Option<u64> {
+    let mem_region = classify(addr)
+    if mem_region is .OpenBus { return .None }
+    .Some(resolve_offset(addr, mem_region))
+}
+
+pub fn region_name(mem_region: Region) -> str {
+    if mem_region is .Bios { return "BIOS" }
+    if mem_region is .Ewram { return "EWRAM" }
+    if mem_region is .Iwram { return "IWRAM" }
+    if mem_region is .Io { return "IO" }
+    if mem_region is .Pal { return "PAL" }
+    if mem_region is .Vram { return "VRAM" }
+    if mem_region is .Oam { return "OAM" }
+    if mem_region is .Rom { return "ROM" }
+    if mem_region is .Save { return "SAVE" }
+    "open bus"
+}

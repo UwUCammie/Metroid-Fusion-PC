@@ -1,0 +1,244 @@
+namespace mf.core
+
+// MFS1 / MFS2 / MFS3 / MFS4 sprite packs (samus.mfs, sax.mfs).
+//
+// Port of the validation half of src/mf_skin_pack.cpp: the header, sprites,
+// frame bindings and tile/palette records are checked exactly like the C++
+// loader, so a pack the game accepts parses here and one it rejects does not.
+// No C, no shims: plain byte access.
+
+pub const MAX_BYTES: u64 = 4 * 1024 * 1024
+pub const MAX_SCALE: u64 = 4
+pub const MAX_SPRITES: u64 = 1024
+pub const MAX_SPRITE_DIM: u64 = 256
+pub const MAX_BINDINGS: u64 = 4096
+
+const GFX_FIRST: u64 = 0x2B505A
+const GFX_LAST_END: u64 = 0x2E4650
+const PALETTE_FIRST: u64 = 0x28DD7C
+const PALETTE_LAST_END: u64 = 0x28F93C
+const OAM_FIRST: u64 = 0x280000
+const OAM_END: u64 = 0x320000
+const PALETTE_KEY: u64 = 0x80000000
+
+@derive(Copy)
+pub enum PackError {
+    Empty,
+    TooLarge,
+    BadMagic,
+    Truncated,
+    BadScale,
+    BadReserved,
+    TooManySprites,
+    BadSpriteSize,
+    BadBinding,
+    BadFlags,
+    BadRecord,
+    BadPalette,
+    NotSorted,
+}
+
+@derive(Copy)
+pub struct PackInfo {
+    version: u8,      // 1..4
+    scale: u64,       // tile resolution multiplier (1..4)
+    sprites: u64,     // MFS3/MFS4 full-body sprites
+    bindings: u64,    // MFS3/MFS4 frame bindings
+    records: u64,     // tile + palette overrides
+    size: u64,        // bytes checked
+}
+
+pub fn PackInfo.version(i: PackInfo) -> u8 {
+    i.version
+}
+
+pub fn PackInfo.scale(i: PackInfo) -> u64 {
+    i.scale
+}
+
+pub fn PackInfo.sprites(i: PackInfo) -> u64 {
+    i.sprites
+}
+
+pub fn PackInfo.bindings(i: PackInfo) -> u64 {
+    i.bindings
+}
+
+pub fn PackInfo.records(i: PackInfo) -> u64 {
+    i.records
+}
+
+pub fn PackInfo.size(i: PackInfo) -> u64 {
+    i.size
+}
+
+// True when the bytes are a pack the game would load.
+pub fn accepts(bytes: [u8]) -> bool {
+    try {
+        let _ = parse(bytes)?
+        true
+    } catch {
+        e => { let _ = e; false },
+    }
+}
+
+// Validates a pack and returns what it holds. Reads no more than MAX_BYTES.
+pub fn parse(bytes: [u8]) -> PackInfo fails { PackError } {
+    let size = bytes.len()
+    if size < 4 { fail .Empty }
+    if size > MAX_BYTES { fail .TooLarge }
+
+    let version: u8 = 0
+    let scale: u64 = 1
+    let pos: u64 = 0
+    let sprites: u64 = 0
+    let bindings: u64 = 0
+    let magic = magic_of(bytes)
+
+    if magic == 1 {
+        if (size - 4) % 36 != 0 { fail .Truncated }
+        version = 1
+        scale = 1
+        pos = 4
+    } else if magic == 2 {
+        if size < 8 { fail .Truncated }
+        scale = bytes[4].to_u64()
+        if scale < 1 || scale > MAX_SCALE { fail .BadScale }
+        if bytes[5] != 0 || bytes[6] != 0 || bytes[7] != 0 { fail .BadReserved }
+        version = 2
+        pos = 8
+    } else if magic == 3 || magic == 4 {
+        if size < 8 { fail .Truncated }
+        scale = bytes[4].to_u64()
+        if scale < 1 || scale > MAX_SCALE { fail .BadScale }
+        if bytes[5] != 0 { fail .BadReserved }
+        sprites = read_u16(bytes, 6)
+        if sprites > MAX_SPRITES { fail .TooManySprites }
+        version = if magic == 4 { 4 } else { 3 }
+        pos = 8
+        for _ in 0..sprites {
+            if size - pos < 4 { fail .Truncated }
+            let w = read_u16(bytes, pos)
+            let h = read_u16(bytes, pos + 2)
+            pos += 4
+            if w == 0 || w > MAX_SPRITE_DIM || h == 0 || h > MAX_SPRITE_DIM {
+                fail .BadSpriteSize
+            }
+            let row_stride = (w + 1) / 2
+            let pixels = row_stride * h
+            if size - pos < pixels { fail .Truncated }
+            pos += pixels
+        }
+        if size - pos < 4 { fail .Truncated }
+        bindings = read_u32(bytes, pos)
+        pos += 4
+        if bindings > MAX_BINDINGS { fail .BadBinding }
+        let stride: u64 = if version == 4 { 20 } else { 12 }
+        if size - pos < bindings * stride { fail .Truncated }
+        let prev_oam: u64 = 0
+        let prev_body: u64 = 0
+        let prev_legs: u64 = 0
+        let prev_armed: u64 = 0
+        let first = true
+        for _ in 0..bindings {
+            let oam = read_u32(bytes, pos)
+            let body = if version == 4 { read_u32(bytes, pos + 4) } else { 0 }
+            let legs = if version == 4 { read_u32(bytes, pos + 8) } else { 0 }
+            let at = pos + (if version == 4 { 12 } else { 4 })
+            let sprite = read_u16(bytes, at)
+            let offset_x = read_s16(bytes, at + 2)
+            let offset_y = read_s16(bytes, at + 4)
+            let flags = bytes[at + 6].to_u64()
+            let tile_end = bytes[at + 7].to_u64()
+            let armed = if (flags & 16) != 0 { 1 } else { 0 }
+            if oam < OAM_FIRST || oam >= OAM_END || (oam & 1) != 0 { fail .BadBinding }
+            if !gfx_offset_ok(body) || !gfx_offset_ok(legs) { fail .BadBinding }
+            if sprite >= sprites { fail .BadBinding }
+            if offset_x < -512 || offset_x > 512 { fail .BadBinding }
+            if offset_y < -512 || offset_y > 512 { fail .BadBinding }
+            if version == 4 {
+                if (flags & 224) != 0 { fail .BadFlags }
+            } else if (flags & 252) != 0 {
+                fail .BadFlags
+            }
+            if tile_end == 0 || tile_end > 128 { fail .BadBinding }
+            if !first && !key_greater(oam, body, legs, armed, prev_oam, prev_body, prev_legs, prev_armed) {
+                fail .NotSorted
+            }
+            prev_oam = oam
+            prev_body = body
+            prev_legs = legs
+            prev_armed = armed
+            first = false
+            pos += stride
+        }
+    } else {
+        fail .BadMagic
+    }
+
+    let tile_size = 32 * scale * scale
+    let records: u64 = 0
+    let prev_key: u64 = 0
+    let has_prev = false
+    while pos < size {
+        if size - pos < 4 { fail .Truncated }
+        let key = read_u32(bytes, pos)
+        pos += 4
+        let palette = (key & PALETTE_KEY) != 0
+        let offset = key & 0x7FFFFFFF
+        if palette {
+            if offset < PALETTE_FIRST || offset > PALETTE_LAST_END - 32 { fail .BadRecord }
+            if (offset - PALETTE_FIRST) % 32 != 0 { fail .BadRecord }
+        } else {
+            if offset < GFX_FIRST || offset > GFX_LAST_END - 32 { fail .BadRecord }
+            if (offset & 1) != 0 { fail .BadRecord }
+        }
+        if has_prev && prev_key >= key { fail .NotSorted }
+        let payload = if palette { 32 } else { tile_size }
+        if size - pos < payload { fail .Truncated }
+        if palette {
+            let i: u64 = 1
+            while i < payload {
+                if (bytes[pos + i] & 128) != 0 { fail .BadPalette }
+                i += 2
+            }
+        }
+        prev_key = key
+        has_prev = true
+        pos += payload
+        records += 1
+    }
+
+    PackInfo { version, scale, sprites, bindings, records, size }
+}
+
+fn magic_of(bytes: [u8]) -> u64 {
+    if bytes[0] != 77 || bytes[1] != 70 || bytes[2] != 83 { return 0 }
+    if bytes[3] < 49 || bytes[3] > 52 { return 0 }
+    bytes[3].to_u64() - 48
+}
+
+fn gfx_offset_ok(off: u64) -> bool {
+    off == 0 || (off >= OAM_FIRST && off < OAM_END)
+}
+
+fn key_greater(a_oam: u64, a_body: u64, a_legs: u64, a_armed: u64,
+               b_oam: u64, b_body: u64, b_legs: u64, b_armed: u64) -> bool {
+    if a_oam != b_oam { return a_oam > b_oam }
+    if a_body != b_body { return a_body > b_body }
+    if a_legs != b_legs { return a_legs > b_legs }
+    a_armed > b_armed
+}
+
+fn read_u16(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() | (bytes[at + 1].to_u64() << 8)
+}
+
+fn read_u32(bytes: [u8], at: u64) -> u64 {
+    read_u16(bytes, at) | (read_u16(bytes, at + 2) << 16)
+}
+
+fn read_s16(bytes: [u8], at: u64) -> i64 {
+    let raw = read_u16(bytes, at)
+    if raw >= 32768 { raw.to_i64() - 65536 } else { raw.to_i64() }
+}

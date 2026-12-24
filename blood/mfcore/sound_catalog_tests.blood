@@ -1,0 +1,95 @@
+namespace mf.core
+
+// Parity tests for sound_catalog.blood against src/mf_sound_catalog.cpp.
+
+test "catalog counts follow the C++ header" {
+    assert SOUND_COUNT == 745
+    assert FIRST_SFX == 100
+    assert category_count() == 22
+}
+
+test "catalog spot-check names at both ends of the table" {
+    assert (sound_name(0) ?? "") == "MUSIC_NONE"
+    assert (sound_name(4) ?? "") == "Sector 1 (SRX) - SR388 Reproduction Area"
+    assert (sound_name(16) ?? "") == "Item Obtainment Jingle"
+    assert (sound_name(100) ?? "") != ""
+    assert (sound_name(744) ?? "") == "Twenty Seconds To Impact"
+    assert (sound_name(SOUND_COUNT) ?? "") == ""
+}
+
+test "catalog hidden empty slots and their categories" {
+    if sound(0) is .Some(s) {
+        assert s.is_hidden()
+    } else {
+        assert false
+    }
+    if sound(4) is .Some(s) {
+        assert !s.is_hidden()
+        assert s.category() == 0
+    } else {
+        assert false
+    }
+    let rows = visible_rows()
+    assert rows.len() < SOUND_COUNT
+    assert rows.len() > 600
+    assert rows[0].id() == 1
+}
+
+test "catalog categories: names and music/SFX split" {
+    let cats = all_categories()
+    assert cats.len() == 22
+    assert cats[0].name() == "Sector Music"
+    assert !cats[0].is_sfx()
+    assert cats[21].name() == "Unused SFX"
+    assert cats[21].is_sfx()
+    let sector_music = rows_in_category(0)
+    assert sector_music.len() > 0
+    assert sector_music[0].name().contains("Sector 1")
+    if category(0) is .Some(c) {
+        assert c.name() == "Sector Music"
+    } else {
+        assert false
+    }
+    assert category(category_count()).is_none()
+}
+
+test "catalog sounds know whether they are songs or effects" {
+    if sound(4) is .Some(song) {
+        assert !song.is_sfx()
+    } else {
+        assert false
+    }
+    if sound(200) is .Some(effect) {
+        assert effect.is_sfx()
+    } else {
+        assert false
+    }
+    if sound(0) is .Some(hidden) {
+        assert !hidden.is_sfx()
+    }
+}
+
+test "catalog search matches names case-insensitively" {
+    let rows = search("sector 1", -1)
+    assert rows.len() > 0
+    let none = search("no such sound exists", -1)
+    assert none.len() == 0
+    let filtered = search("sector", 0)
+    for i in 0..filtered.len() {
+        assert filtered[i].category() == 0
+    }
+    let all = search("", -1)
+    assert all.len() == visible_rows().len()
+}
+
+test "catalog every id maps to a row with a stable name" {
+    for i in 0..SOUND_COUNT {
+        if sound(i) is .Some(s) {
+            assert s.category() >= -1
+            assert s.category() < category_count().to_i64()
+            assert s.name().len() > 0
+        } else {
+            assert false
+        }
+    }
+}

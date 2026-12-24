@@ -1,0 +1,130 @@
+namespace mf.core
+
+// Tests for gba_bus.blood: storage sizing, endian access, mirrors, read-only
+// regions and ROM power-of-two mirroring.
+
+fn make_rom(size: u64, seed: u8) -> Vec<u8> {
+    let rom = Vec.new<u8>()
+    for i in 0..size {
+        rom.push(((seed.to_u64() + i) & 255).to_u8())
+    }
+    rom
+}
+
+fn blank_bios() -> Vec<u8> {
+    let bios = Vec.new<u8>()
+    for i in 0..BIOS_SIZE {
+        bios.push((i & 255).to_u8())
+    }
+    bios
+}
+
+fn test_bus(rom_size: u64, sram_size: u64) -> Bus {
+    let bios = blank_bios()
+    let rom = make_rom(rom_size, 3)
+    Bus.new(bios.view_of(), rom.view_of(), sram_size)
+}
+
+test "gba bus: storage sizes follow the inputs" {
+    let bus = test_bus(1024, 32 * 1024)
+    assert bus.rom_len() == 1024
+    assert bus.sram_len() == 32 * 1024
+    let no_save = test_bus(1024, 0)
+    assert no_save.sram_len() == 0
+}
+
+test "gba bus: byte, halfword and word writes land little-endian" {
+    let bus = test_bus(1024, 0)
+    bus.write8(0x02000000, 0x12)
+    bus.write8(0x02000001, 0x34)
+    assert bus.read8(0x02000000) == 0x12
+    assert bus.read16(0x02000000) == 0x3412
+    bus.write16(0x02000004, 0xBEEF)
+    assert bus.read16(0x02000004) == 0xBEEF
+    bus.write32(0x02000008, 0xDEADBEEF)
+    assert bus.read32(0x02000008) == 0xDEADBEEF
+    assert bus.read8(0x02000008) == 0xEF
+    assert bus.read8(0x0200000B) == 0xDE
+}
+
+test "gba bus: EWRAM and IWRAM mirror their images" {
+    let bus = test_bus(1024, 0)
+    bus.write8(0x02000010, 0xAB)
+    assert bus.read8(0x02040010) == 0xAB
+    assert bus.read8(0x02400010) == 0xAB
+    bus.write8(0x03000020, 0xCD)
+    assert bus.read8(0x03008020) == 0xCD
+    assert bus.read8(0x03010020) == 0xCD
+}
+
+test "gba bus: PAL, VRAM and OAM hold their data" {
+    let bus = test_bus(1024, 0)
+    bus.write16(0x05000000, 0x7FFF)
+    assert bus.read16(0x05000000) == 0x7FFF
+    assert bus.read16(0x05000400) == 0x7FFF
+    bus.write8(0x06000000, 0x55)
+    assert bus.read8(0x06000000) == 0x55
+    bus.write8(0x06017000, 0x66)
+    assert bus.read8(0x06017000) == 0x66
+    bus.write8(0x06018000, 0x99)
+    assert bus.read8(0x06018000) == 0
+    bus.write8(0x07000002, 0x77)
+    assert bus.read8(0x07000002) == 0x77
+    assert bus.read8(0x07000402) == 0x77
+}
+
+test "gba bus: ROM reads but never writes" {
+    let bus = test_bus(2048, 0)
+    assert bus.read8(0x08000000) == 3
+    assert bus.read8(0x08000001) == 4
+    bus.write8(0x08000000, 0xFF)
+    assert bus.read8(0x08000000) == 3
+    bus.write16(0x08000000, 0xFFFF)
+    assert bus.read16(0x08000000) == 0x0403
+}
+
+test "gba bus: power-of-two ROMs mirror across the window" {
+    let bus = test_bus(1024, 0)
+    assert bus.read8(0x08000400) == bus.read8(0x08000000)
+    assert bus.read8(0x0A000400) == bus.read8(0x08000000)
+    assert bus.read8(0x0C000800) == bus.read8(0x08000000)
+}
+
+test "gba bus: BIOS is read-only and sized to 16 KB" {
+    let bus = test_bus(1024, 0)
+    assert bus.read8(0x00000000) == 0
+    assert bus.read8(0x00000010) == 0x10
+    bus.write8(0x00000010, 0xFF)
+    assert bus.read8(0x00000010) == 0x10
+}
+
+test "gba bus: save RAM reads and writes, and is absent at zero size" {
+    let bus = test_bus(1024, 64 * 1024)
+    bus.write8(0x0E000000, 0x99)
+    assert bus.read8(0x0E000000) == 0x99
+    bus.write16(0x0E000100, 0x1234)
+    assert bus.read16(0x0E000100) == 0x1234
+    let no_save = test_bus(1024, 0)
+    no_save.write8(0x0E000000, 0x99)
+    assert no_save.read8(0x0E000000) == 0
+}
+
+test "gba bus: unmapped and IO addresses are inert" {
+    let bus = test_bus(1024, 0)
+    bus.write8(0x04000000, 0xFF)
+    assert bus.read8(0x04000000) == 0
+    bus.write32(0x01000000, 0xFFFFFFFF)
+    assert bus.read32(0x01000000) == 0
+    assert bus.read8(0xFFFFFFFF) == 0
+}
+
+test "gba bus: a non-power-of-two ROM reads its bytes then zero" {
+    let bios = blank_bios()
+    let rom = make_rom(1536, 3)
+    let bus = Bus.new(bios.view_of(), rom.view_of(), 0)
+    assert bus.read8(0x08000000) == 3
+    let expected: u64 = (3 + 0x5FF) & 255
+    assert bus.read8(0x080005FF) == expected.to_u8()
+    assert bus.read8(0x08000600) == 0
+    assert bus.read8(0x09000000) == 0
+}

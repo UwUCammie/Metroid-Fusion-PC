@@ -1,0 +1,290 @@
+namespace mf.core
+
+// music.ini: custom song and sound-effect replacements.
+//
+// Faithful port of the persistence half of src/mf_music.cpp (Metroid Fusion
+// PC): the same sections, keys, defaults, clamping and file text. Load and
+// save use std.sys.Fs only - no C, no shims.
+//
+//   [Options]   enabled = 1|0 (off keeps the whole list)
+//   [Music]     <sound id> = <path>
+//   [MusicTrim] <sound id>.volume|loop_start|loop_end = <number>
+
+pub const TRACK_COUNT: u64 = 745
+
+const DEFAULT_VOLUME: u64 = 100
+const MAX_VOLUME: u64 = 200
+
+@derive(Copy)
+pub struct Trim {
+    volume: u64,
+    loop_start_ms: u64,
+    loop_end_ms: u64,
+}
+
+pub struct Store {
+    enabled: bool,
+    paths: Map<u64, str>,
+    trims: Map<u64, Trim>,
+}
+
+pub fn Trim.new() -> Trim {
+    Trim { volume: DEFAULT_VOLUME, loop_start_ms: 0, loop_end_ms: 0 }
+}
+
+pub fn Trim.is_default(t: Trim) -> bool {
+    t.volume == DEFAULT_VOLUME && t.loop_start_ms == 0 && t.loop_end_ms == 0
+}
+
+pub fn Trim.volume_percent(t: Trim) -> u64 {
+    t.volume
+}
+
+pub fn Trim.loop_start(t: Trim) -> u64 {
+    t.loop_start_ms
+}
+
+pub fn Trim.loop_end(t: Trim) -> u64 {
+    t.loop_end_ms
+}
+
+pub fn Store.new() -> Store {
+    Store { enabled: true, paths: Map.new<u64, str>(), trims: Map.new<u64, Trim>() }
+}
+
+pub fn Store.is_enabled(s: Store) -> bool {
+    s.enabled
+}
+
+pub fn Store.set_enabled(mut s: Store, on: bool) {
+    s.enabled = on
+}
+
+pub fn Store.path(s: Store, id: u64) -> Option<str> {
+    s.paths.lookup(id)
+}
+
+pub fn Store.count(s: Store) -> u64 {
+    s.paths.len()
+}
+
+pub fn Store.set_path(mut s: Store, id: u64, path: str) {
+    if id >= TRACK_COUNT { return }
+    let value = unquote(path.trim())
+    if value.is_empty() {
+        let _ = s.paths.remove(id)
+    } else {
+        s.paths.insert(id, value.clone())
+    }
+}
+
+pub fn Store.clear_path(mut s: Store, id: u64) {
+    let _ = s.paths.remove(id)
+}
+
+pub fn Store.trim(s: Store, id: u64) -> Trim {
+    s.trims.lookup(id) ?? Trim.new()
+}
+
+pub fn Store.set_trim(mut s: Store, id: u64, volume: u64, loop_start_ms: u64, loop_end_ms: u64) {
+    if id >= TRACK_COUNT { return }
+    let next = Trim {
+        volume: std.num.clamp(volume, 0, MAX_VOLUME),
+        loop_start_ms,
+        loop_end_ms,
+    }
+    if next.is_default() {
+        let _ = s.trims.remove(id)
+    } else {
+        s.trims.insert(id, next)
+    }
+}
+
+// Parses music.ini text. Never fails: unknown lines, sections and keys are
+// skipped, exactly like the C++ reader.
+pub fn Store.parse(text: str) -> Store {
+    let store = Store.new()
+    let section = ""
+    for line in text.lines() {
+        let t = strip_bom(line).trim()
+        if t.is_empty() { continue }
+        let first = t.byte(0)
+        if first == 59 || first == 35 { continue }
+        if t.starts_with("[") && t.ends_with("]") {
+            section = slice_owned(t, 1, t.len() - 1).trim()
+            continue
+        }
+        let eq = t.find("=") ?? std.u64.MAX
+        if eq == std.u64.MAX { continue }
+        let key = slice_owned(t, 0, eq).trim()
+        let value = unquote(slice_owned(t, eq + 1, t.len()).trim())
+        if section == "Options" {
+            if key == "enabled" {
+                store.set_enabled(!is_off(value))
+            }
+        } else if section == "Music" {
+            if parse_number(key) is .Some(id) {
+                if id < TRACK_COUNT && !value.is_empty() {
+                    store.paths.insert(id, value.clone())
+                }
+            }
+        } else if section == "MusicTrim" {
+            parse_trim(mut store, key, value)
+        }
+    }
+    store
+}
+
+fn parse_trim(mut store: Store, key: str, value: str) {
+    let dot = key.find(".") ?? std.u64.MAX
+    if dot == std.u64.MAX { return }
+    let id = parse_number(slice_owned(key, 0, dot).trim()) ?? std.u64.MAX
+    if id >= TRACK_COUNT { return }
+    let number = parse_nonnegative(value) ?? std.u64.MAX
+    if number == std.u64.MAX { return }
+    let field = slice_owned(key, dot + 1, key.len()).trim()
+    let current = store.trim(id)
+    if field == "volume" {
+        store.set_trim(id, number, current.loop_start(), current.loop_end())
+    } else if field == "loop_start" {
+        store.set_trim(id, current.volume_percent(), number, current.loop_end())
+    } else if field == "loop_end" {
+        store.set_trim(id, current.volume_percent(), current.loop_start(), number)
+    }
+}
+
+// The exact text src/mf_music.cpp writes, so a file can move between the two
+// implementations without a diff.
+pub fn Store.to_text(s: Store) -> str {
+    let out = ""
+    std.text.push(mut out, "; Metroid Fusion custom music and sound effect replacements.\n")
+    std.text.push(mut out, "; Keys are sound ids: 0-99 songs, 100-744 sound effects.\n")
+    std.text.push(mut out, "; OGG Vorbis (.ogg) is the recommended format.\n")
+    std.text.push(mut out, "[Options]\n")
+    std.text.push(mut out, "; enabled = 0 plays the cartridge's own audio and keeps the list.\n")
+    std.text.push(mut out, "enabled = ")
+    std.text.push(mut out, if s.enabled { "1" } else { "0" })
+    std.text.push(mut out, "\n[Music]\n")
+    let ids = s.paths.keys()
+    ids.sort()
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let path = s.paths.lookup(id) ?? ""
+        if path.is_empty() { continue }
+        std.text.push(mut out, std.text.show(id))
+        std.text.push(mut out, " = ")
+        std.text.push(mut out, path)
+        std.text.push(mut out, "\n")
+    }
+    let trim_ids = s.trims.keys()
+    trim_ids.sort()
+    let any_trim = false
+    for i in 0..trim_ids.len() {
+        if !s.trim(trim_ids[i]).is_default() {
+            any_trim = true
+        }
+    }
+    if any_trim {
+        std.text.push(mut out, "[MusicTrim]\n")
+        std.text.push(mut out, "; Per-sound volume percent and loop range in milliseconds\n")
+        std.text.push(mut out, "; (loop_start/loop_end of 0 = whole file).\n")
+        for i in 0..trim_ids.len() {
+            let id = trim_ids[i]
+            let t = s.trim(id)
+            if t.volume_percent() != DEFAULT_VOLUME {
+                std.text.push(mut out, std.text.show(id))
+                std.text.push(mut out, ".volume = ")
+                std.text.push(mut out, std.text.show(t.volume_percent()))
+                std.text.push(mut out, "\n")
+            }
+            if t.loop_start() != 0 {
+                std.text.push(mut out, std.text.show(id))
+                std.text.push(mut out, ".loop_start = ")
+                std.text.push(mut out, std.text.show(t.loop_start()))
+                std.text.push(mut out, "\n")
+            }
+            if t.loop_end() != 0 {
+                std.text.push(mut out, std.text.show(id))
+                std.text.push(mut out, ".loop_end = ")
+                std.text.push(mut out, std.text.show(t.loop_end()))
+                std.text.push(mut out, "\n")
+            }
+        }
+    }
+    out
+}
+
+pub fn Store.load(path: str) -> Store needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { return Store.new() },
+        std.Malformed { .. } => { return Store.new() },
+    }
+    Store.parse(text)
+}
+
+pub fn Store.save(s: Store, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(s.to_text()))?
+}
+
+fn slice_owned(s: str, from: u64, to: u64) -> str {
+    let out = ""
+    std.text.push(mut out, s[from..to])
+    out
+}
+
+fn strip_bom(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 239 && s.byte(1) == 187 && s.byte(2) == 191 {
+        return slice_owned(s, 3, s.len())
+    }
+    s.clone()
+}
+
+fn unquote(s: str) -> str {
+    if s.len() >= 2 {
+        let first = s.byte(0)
+        let last = s.byte(s.len() - 1)
+        if (first == 34 && last == 34) || (first == 39 && last == 39) {
+            return slice_owned(s, 1, s.len() - 1)
+        }
+    }
+    s.clone()
+}
+
+fn parse_number(text: str) -> Option<u64> {
+    let t = text.trim()
+    if t.is_empty() { return .None }
+    let n = try { std.text.parse_u64(t)? } catch {
+        std.Malformed { .. } => { return .None },
+        std.Overflow { .. } => { return .None },
+    }
+    .Some(n)
+}
+
+// Trim values follow the C++ reader (strtol + clamp), so a negative number is
+// accepted and becomes 0 rather than being ignored.
+fn parse_nonnegative(text: str) -> Option<u64> {
+    let t = text.trim()
+    if t.is_empty() { return .None }
+    let n = try { std.text.parse_i64(t)? } catch {
+        std.Malformed { .. } => { return .None },
+        std.Overflow { .. } => { return .None },
+    }
+    if n < 0 { return .Some(0) }
+    .Some(n.to_u64())
+}
+
+fn is_off(value: str) -> bool {
+    let v = ascii_lower(value.trim())
+    v == "0" || v == "off" || v == "false" || v == "no" || v == "disabled"
+}
+
+fn ascii_lower(s: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 128 { return s.clone() }
+        let lower = if b >= 65 && b <= 90 { b + 32 } else { b }
+        bytes.push_byte(lower)
+    }
+    try { bytes.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}

@@ -1,0 +1,112 @@
+namespace mf.core
+
+// Parity tests for rom_identity.blood against src/mf_options.cpp and
+// src/mf_coop.cpp, on synthetic images (no copyrighted ROM in the repo).
+
+fn blank_rom(size: u64) -> Vec<u8> {
+    let rom = Vec.new<u8>()
+    for _ in 0..size {
+        rom.push(0)
+    }
+    rom
+}
+
+fn poke_str(mut rom: Vec<u8>, at: u64, text: str) {
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        rom[at + i] = bytes[i]
+    }
+}
+
+fn poke_u32(mut rom: Vec<u8>, at: u64, v: u64) {
+    rom[at] = (v & 255).to_u8()
+    rom[at + 1] = ((v >> 8) & 255).to_u8()
+    rom[at + 2] = ((v >> 16) & 255).to_u8()
+    rom[at + 3] = ((v >> 24) & 255).to_u8()
+}
+
+fn poke_slot_table(mut rom: Vec<u8>) {
+    let at = 0x58225C
+    rom[at] = 0x00
+    rom[at + 1] = 0x82
+    rom[at + 2] = 0x03
+    rom[at + 3] = 0x02
+    rom[at + 4] = 0x00
+    rom[at + 5] = 0xA6
+    rom[at + 6] = 0x03
+    rom[at + 7] = 0x02
+    rom[at + 8] = 0x00
+    rom[at + 9] = 0xCA
+    rom[at + 10] = 0x03
+    rom[at + 11] = 0x02
+    rom[at + 12] = 0x00
+    rom[at + 13] = 0x94
+    rom[at + 14] = 0x03
+    rom[at + 15] = 0x02
+}
+
+test "rom: title and launcher compatibility label" {
+    assert RETAIL_USA_SHA1.len() == 40
+    assert JAPAN_SHA1.len() == 40
+    let rom = blank_rom(0xC0)
+    poke_str(mut rom, 0xAC, "AMTE")
+    assert title(rom.view_of()) == "AMTE"
+    if compatibility_label(rom.view_of()) is .Some(label) {
+        assert label == "US romhack"
+    } else {
+        assert false
+    }
+    poke_str(mut rom, 0xAC, "AMTJ")
+    assert title(rom.view_of()) == "AMTJ"
+    if compatibility_label(rom.view_of()) is .Some(label) {
+        assert label == "Japanese romhack"
+    } else {
+        assert false
+    }
+    poke_str(mut rom, 0xAC, "ZZZZ")
+    assert compatibility_label(rom.view_of()).is_none()
+    assert title(rom.view_of()[0..0x80]) == ""
+    assert compatibility_label(rom.view_of()[0..0x80]).is_none()
+}
+
+test "rom: USA hack detection and its boundaries" {
+    let rom = blank_rom(8 * 1024 * 1024)
+    poke_str(mut rom, 0xAC, "AMTE")
+    poke_str(mut rom, 0x582200, "MetroidEpisode4A")
+    poke_slot_table(mut rom)
+    poke_u32(mut rom, 0x074DA4, 0x08001000)
+    assert verify_usa_hack(rom.view_of())
+    assert !verify_mars_rom(rom.view_of())
+    assert !is_retail_usa(rom.view_of())
+
+    // Wrong event table pointer: past the end of the image.
+    poke_u32(mut rom, 0x074DA4, 0x08000000 + 8 * 1024 * 1024)
+    assert !verify_usa_hack(rom.view_of())
+    // Last valid pointer: table ends exactly at the end of the image.
+    poke_u32(mut rom, 0x074DA4, 0x08000000 + 8 * 1024 * 1024 - 110 * 12)
+    assert verify_usa_hack(rom.view_of())
+    // Too small / too large images are refused even with the right bytes.
+    assert !verify_usa_hack(rom.view_of()[0..(8 * 1024 * 1024 - 1)])
+    // A bad slot table byte.
+    rom[0x58225C + 5] = 0x00
+    assert !verify_usa_hack(rom.view_of())
+    poke_slot_table(mut rom)
+    assert verify_usa_hack(rom.view_of())
+    // A bad header character.
+    poke_str(mut rom, 0x582200, "MetroidEpisode4B")
+    assert !verify_usa_hack(rom.view_of())
+    poke_str(mut rom, 0x582200, "MetroidEpisode4A")
+    // A Japanese title is not a USA hack.
+    poke_str(mut rom, 0xAC, "AMTJ")
+    assert !verify_usa_hack(rom.view_of())
+}
+
+test "rom: MARS and retail checks reject blank images" {
+    let rom = blank_rom(8 * 1024 * 1024)
+    assert !verify_mars_rom(rom.view_of())
+    assert !is_retail_usa(rom.view_of())
+    poke_str(mut rom, 0xAC, "AMTE")
+    assert !verify_mars_rom(rom.view_of())
+    assert !is_retail_usa(rom.view_of())
+    assert !verify_mars_rom(rom.view_of()[0..(4 * 1024 * 1024)])
+}

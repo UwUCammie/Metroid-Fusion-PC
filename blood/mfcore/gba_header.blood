@@ -1,0 +1,81 @@
+namespace mf.core
+
+// GBA cartridge header (the first 0xC0 bytes of every ROM): title, game and
+// maker codes, version, the fixed 0x96 byte and the header checksum.
+//
+// Phase 2 groundwork for the Blood runtime: the bus and ROM loader need the
+// header before anything else. Implemented from the GBA header layout and
+// checked against the retail cartridge.
+
+pub const HEADER_MIN: u64 = 0xC0
+pub const HEADER_TITLE_OFFSET: u64 = 0xA0
+pub const TITLE_LEN: u64 = 12
+pub const HEADER_GAME_CODE_OFFSET: u64 = 0xAC
+pub const HEADER_MAKER_OFFSET: u64 = 0xB0
+pub const HEADER_FIXED_OFFSET: u64 = 0xB2
+pub const FIXED_BYTE: u8 = 0x96
+pub const HEADER_VERSION_OFFSET: u64 = 0xBC
+pub const HEADER_CHECKSUM_OFFSET: u64 = 0xBD
+const CHECKSUM_SUM_OFFSET: u64 = 0xA0
+const CHECKSUM_SUM_END: u64 = 0xBC
+const CHECKSUM_SEED: u64 = 0x19
+
+pub struct Header {
+    title: str,       // trailing NULs removed
+    game_code: str,
+    maker: str,
+    version: u8,
+    checksum: u8,     // stored complement byte
+    computed: u8,     // complement of the header bytes
+    fixed_ok: bool,   // 0xB2 == 0x96
+}
+
+pub fn Header.title(h: Header) -> str { h.title.clone() }
+pub fn Header.game_code(h: Header) -> str { h.game_code.clone() }
+pub fn Header.maker(h: Header) -> str { h.maker.clone() }
+pub fn Header.version(h: Header) -> u8 { h.version }
+pub fn Header.checksum(h: Header) -> u8 { h.checksum }
+pub fn Header.computed_checksum(h: Header) -> u8 { h.computed }
+pub fn Header.fixed_ok(h: Header) -> bool { h.fixed_ok }
+pub fn Header.checksum_ok(h: Header) -> bool { h.checksum == h.computed }
+
+// The complement byte a correct header stores at 0xBD.
+pub fn header_checksum(rom: [u8]) -> u8 {
+    let sum: u64 = CHECKSUM_SEED
+    for i in CHECKSUM_SUM_OFFSET..(CHECKSUM_SUM_END + 1) {
+        sum += rom[i].to_u64()
+    }
+    ((256 - (sum & 0xFF)) & 0xFF).to_u8()
+}
+
+// Parses the header; none when the image is shorter than 0xC0 bytes.
+pub fn parse_header(rom: [u8]) -> Option<Header> {
+    if rom.len() < HEADER_MIN { return .None }
+    .Some(Header {
+        title: trim_nul(rom[HEADER_TITLE_OFFSET..(HEADER_TITLE_OFFSET + TITLE_LEN)]),
+        game_code: ascii_text(rom[HEADER_GAME_CODE_OFFSET..(HEADER_GAME_CODE_OFFSET + 4)]),
+        maker: ascii_text(rom[HEADER_MAKER_OFFSET..(HEADER_MAKER_OFFSET + 2)]),
+        version: rom[HEADER_VERSION_OFFSET],
+        checksum: rom[HEADER_CHECKSUM_OFFSET],
+        computed: header_checksum(rom),
+        fixed_ok: rom[HEADER_FIXED_OFFSET] == FIXED_BYTE,
+    })
+}
+
+pub fn header_checksum_ok(rom: [u8]) -> bool {
+    if rom.len() < HEADER_MIN { return false }
+    rom[HEADER_CHECKSUM_OFFSET] == header_checksum(rom)
+}
+
+// The 12-byte title as text, stopping at the first NUL.
+fn trim_nul(bytes: [u8]) -> str {
+    let end: u64 = 0
+    while end < bytes.len() && bytes[end] != 0 {
+        end += 1
+    }
+    ascii_text(bytes[0..end])
+}
+
+fn ascii_text(bytes: [u8]) -> str {
+    std.text.from_utf8_lossy(bytes)
+}

@@ -1,0 +1,98 @@
+namespace mf.core
+
+// Tests for gba_header.blood against the GBA header layout and the retail
+// cartridge (checked by a separate smoke run).
+
+fn header_rom() -> Vec<u8> {
+    let rom = Vec.new<u8>()
+    for _ in 0..0x100 {
+        rom.push(0)
+    }
+    poke_text(mut rom, HEADER_TITLE_OFFSET, "METROID4USA")
+    poke_text(mut rom, HEADER_GAME_CODE_OFFSET, "AMTE")
+    poke_text(mut rom, HEADER_MAKER_OFFSET, "01")
+    rom[HEADER_FIXED_OFFSET] = 0x96
+    rom[HEADER_VERSION_OFFSET] = 0
+    rom[HEADER_CHECKSUM_OFFSET] = header_checksum(rom.view_of())
+    rom
+}
+
+fn poke_text(mut rom: Vec<u8>, at: u64, text: str) {
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        rom[at + i] = bytes[i]
+    }
+}
+
+test "gba header: retail-like fields parse" {
+    let rom = header_rom()
+    let header = parse_header(rom.view_of()) ?? return
+    assert header.title() == "METROID4USA"
+    assert header.game_code() == "AMTE"
+    assert header.maker() == "01"
+    assert header.version() == 0
+    assert header.fixed_ok()
+    assert header.checksum_ok()
+    assert header.checksum() == header.computed_checksum()
+    assert header_checksum_ok(rom.view_of())
+}
+
+test "gba header: the stored byte is the complement of the sum" {
+    let rom = header_rom()
+    let stored = rom[HEADER_CHECKSUM_OFFSET].to_u64()
+    let sum: u64 = 0x19 +
+        text_sum(rom.view_of(), HEADER_TITLE_OFFSET, HEADER_CHECKSUM_OFFSET)
+    assert stored == (256 - (sum & 0xFF)) & 0xFF
+    let blank = Vec.new<u8>()
+    for _ in 0..0x100 {
+        blank.push(0)
+    }
+    assert header_checksum(blank.view_of()) == 0xE7
+}
+
+// Byte sum helper for the test above.
+fn text_sum(rom: [u8], from: u64, to: u64) -> u64 {
+    let sum: u64 = 0
+    for i in from..to {
+        sum += rom[i].to_u64()
+    }
+    sum
+}
+
+test "gba header: corruption and short images are rejected" {
+    let rom = header_rom()
+    rom[HEADER_TITLE_OFFSET] = 0x41  // change the title, leave the checksum
+    assert !header_checksum_ok(rom.view_of())
+    if parse_header(rom.view_of()) is .Some(header) {
+        assert !header.checksum_ok()
+    } else {
+        assert false
+    }
+    let second = header_rom()
+    second[HEADER_FIXED_OFFSET] = 0
+    if parse_header(second.view_of()) is .Some(header) {
+        assert !header.fixed_ok()
+    } else {
+        assert false
+    }
+    assert parse_header(header_rom().view_of()[0..0x80]).is_none()
+    assert !header_checksum_ok(header_rom().view_of()[0..0x80])
+}
+
+test "gba header: the title stops at the first NUL" {
+    let rom = header_rom()
+    rom[HEADER_TITLE_OFFSET + 5] = 0
+    if parse_header(rom.view_of()) is .Some(header) {
+        assert header.title() == "METRO"
+    } else {
+        assert false
+    }
+    for i in 0..12 {
+        rom[HEADER_TITLE_OFFSET + i] = 0x41 + i.to_u8()
+    }
+    if parse_header(rom.view_of()) is .Some(header) {
+        assert header.title().len() == 12
+    } else {
+        assert false
+    }
+}

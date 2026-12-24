@@ -1,0 +1,365 @@
+namespace mf.core
+
+// The four GBA DMA channels.
+//
+// Port of GbaIo's DMA path in gbarecomp/src/gba/gba_io.cpp: register layout,
+// alignment, word-count defaults, address stepping, immediate and timed
+// (VBlank/HBlank) triggers, repeat with dest-reload, sound-FIFO bursts and
+// the completion IRQ. Transfers run against the Blood bus, so a Blood DMA
+// moves the same bytes the C++ DMA does.
+
+pub const DMA_FIRST_OFFSET: u32 = 0xB0
+pub const DMA_LAST_OFFSET: u32 = 0xDF
+pub const DMA_CHANNEL_COUNT: u64 = 4
+pub const FIFO_A: u32 = 0x040000A0
+pub const FIFO_B: u32 = 0x040000A4
+
+const DMA_ENABLE: u16 = 0x8000
+const DMA_IRQ_ON_END: u16 = 0x4000
+const DMA_START_MASK: u16 = 0x3000
+const DMA_REPEAT: u16 = 0x0200
+const DMA_WORD: u16 = 0x0400
+
+@derive(Copy)
+pub struct DmaChannel {
+    sad: u32,
+    dad: u32,
+    count: u16,
+    control: u16,
+    next_source: u32,
+    next_dest: u32,
+    runs: u64,
+    words: u64,
+}
+
+pub struct Dma {
+    channels: Vec<DmaChannel>,
+    steal_cycles: u64,
+    pending_irq: u16,
+}
+
+pub fn Dma.new() -> Dma {
+    let channels = Vec.new<DmaChannel>()
+    for _ in 0..DMA_CHANNEL_COUNT {
+        channels.push(DmaChannel {
+            sad: 0, dad: 0, count: 0, control: 0,
+            next_source: 0, next_dest: 0, runs: 0, words: 0,
+        })
+    }
+    Dma { channels, steal_cycles: 0, pending_irq: 0 }
+}
+
+pub fn Dma.control(d: Dma, channel: u64) -> u16 {
+    d.channels[channel].control
+}
+
+pub fn Dma.source(d: Dma, channel: u64) -> u32 {
+    d.channels[channel].sad
+}
+
+pub fn Dma.dest(d: Dma, channel: u64) -> u32 {
+    d.channels[channel].dad
+}
+
+pub fn Dma.count(d: Dma, channel: u64) -> u16 {
+    d.channels[channel].count
+}
+
+pub fn Dma.runs(d: Dma, channel: u64) -> u64 {
+    d.channels[channel].runs
+}
+
+pub fn Dma.words(d: Dma, channel: u64) -> u64 {
+    d.channels[channel].words
+}
+
+pub fn Dma.steal_cycles(d: Dma) -> u64 {
+    d.steal_cycles
+}
+
+pub fn Dma.take_irq(mut d: Dma) -> u16 {
+    let bits = d.pending_irq
+    d.pending_irq = 0
+    bits
+}
+
+pub fn Dma.has_irq(d: Dma) -> bool {
+    d.pending_irq != 0
+}
+
+// IO reads for a channel register; the source/dest read back the live next
+// values, as the C++ exposes them.
+pub fn Dma.read16(d: Dma, offset: u32) -> u16 {
+    let channel = dma_channel_of(offset) ?? return 0
+    let rel = offset - (DMA_FIRST_OFFSET + channel.to_u32() * 12)
+    let c = d.channels[channel]
+    if rel == 0 {
+        return (c.next_source & 0xFFFF).to_u16()
+    }
+    if rel == 2 {
+        return (c.next_source >> 16).to_u16()
+    }
+    if rel == 4 {
+        return (c.next_dest & 0xFFFF).to_u16()
+    }
+    if rel == 6 {
+        return (c.next_dest >> 16).to_u16()
+    }
+    if rel == 8 {
+        return c.count
+    }
+    if rel == 10 {
+        return c.control
+    }
+    0
+}
+
+// IO writes; a 0 -> 1 on CNT_H.15 latches the running addresses, and in
+// immediate mode also starts the transfer.
+pub fn Dma.write16(mut d: Dma, mut bus: Bus, offset: u32, value: u16) {
+    let channel = dma_channel_of(offset) ?? return
+    let rel = offset - (DMA_FIRST_OFFSET + channel.to_u32() * 12)
+    let index = channel
+    if rel == 0 {
+        d.channels[index].sad = (d.channels[index].sad & 0xFFFF0000) | value.to_u32()
+        d.channels[index].next_source = d.channels[index].sad
+        return
+    }
+    if rel == 2 {
+        d.channels[index].sad = (d.channels[index].sad & 0xFFFF) | (value.to_u32() << 16)
+        d.channels[index].next_source = d.channels[index].sad
+        return
+    }
+    if rel == 4 {
+        d.channels[index].dad = (d.channels[index].dad & 0xFFFF0000) | value.to_u32()
+        d.channels[index].next_dest = d.channels[index].dad
+        return
+    }
+    if rel == 6 {
+        d.channels[index].dad = (d.channels[index].dad & 0xFFFF) | (value.to_u32() << 16)
+        d.channels[index].next_dest = d.channels[index].dad
+        return
+    }
+    if rel == 8 {
+        d.channels[index].count = value
+        return
+    }
+    if rel != 10 { return }
+    let old = d.channels[index].control
+    d.channels[index].control = value
+    let was_enabled = (old & DMA_ENABLE) != 0
+    let now_enabled = (value & DMA_ENABLE) != 0
+    if !was_enabled && now_enabled {
+        d.channels[index].next_source = d.channels[index].sad & 0x0FFFFFFF
+        d.channels[index].next_dest = d.channels[index].dad
+    }
+    if !was_enabled && now_enabled && (value & DMA_START_MASK) == 0 {
+        d.run_immediate(mut bus, index)
+    }
+}
+
+// Immediate-mode transfer, as run_immediate_dma.
+pub fn Dma.run_immediate(mut d: Dma, mut bus: Bus, channel: u64) {
+    let c = d.channels[channel]
+    let control = c.control
+    let count = dma_word_count(c.count, channel)
+    let word = (control & DMA_WORD) != 0
+    let step: u32 = if word { 4 } else { 2 }
+    let align: u32 = if word { 0xFFFFFFFC } else { 0xFFFFFFFE }
+    let mut_source = c.sad & 0x0FFFFFFF & align
+    let mut_dest = c.dad & 0x0FFFFFFF & align
+    let dest_ctrl = (control >> 5) & 3
+    let src_ctrl = (control >> 7) & 3
+    d.channels[channel].runs += 1
+    d.channels[channel].words += count.to_u64()
+    let source = mut_source
+    let dest = mut_dest
+    let i: u64 = 0
+    while i < count.to_u64() {
+        if word {
+            let value = bus.read32(source)
+            bus.write32(dest, value)
+        } else {
+            let value = bus.read16(source)
+            bus.write16(dest, value)
+        }
+        source = dma_step(source, src_ctrl, step)
+        dest = dma_step(dest, dest_ctrl, step)
+        i += 1
+    }
+    d.steal_cycles += dma_cost(source, dest, word, count)
+    if (control & DMA_REPEAT) == 0 {
+        d.channels[channel].control = control & 0x7FFF
+    }
+    if (control & DMA_IRQ_ON_END) != 0 {
+        d.pending_irq |= dma_irq_bit(channel)
+    }
+}
+
+// VBlank (1) or HBlank (2) transfer, as run_timed_dma.
+pub fn Dma.run_timed(mut d: Dma, mut bus: Bus, start_mode: u16) {
+    let channel: u64 = 0
+    while channel < DMA_CHANNEL_COUNT {
+        let control = d.channels[channel].control
+        if (control & DMA_ENABLE) == 0 {
+            channel += 1
+            continue
+        }
+        if ((control >> 12) & 3) != start_mode {
+            channel += 1
+            continue
+        }
+        let count = dma_word_count(d.channels[channel].count, channel)
+        let word = (control & DMA_WORD) != 0
+        let step: u32 = if word { 4 } else { 2 }
+        let align: u32 = if word { 0xFFFFFFFC } else { 0xFFFFFFFE }
+        let dest_ctrl = (control >> 5) & 3
+        let src_ctrl = (control >> 7) & 3
+        let source = d.channels[channel].next_source & align
+        let dest = d.channels[channel].next_dest & align
+        d.steal_cycles += dma_cost(source, dest, word, count)
+        let s = source
+        let e = dest
+        let i: u64 = 0
+        while i < count.to_u64() {
+            if word {
+                let value = bus.read32(s)
+                bus.write32(e, value)
+            } else {
+                let value = bus.read16(s)
+                bus.write16(e, value)
+            }
+            s = dma_step(s, src_ctrl, step)
+            e = dma_step(e, dest_ctrl, step)
+            i += 1
+        }
+        d.channels[channel].runs += 1
+        d.channels[channel].words += count.to_u64()
+        d.channels[channel].next_source = s
+        if (control & DMA_REPEAT) != 0 {
+            d.channels[channel].next_dest = if dest_ctrl == 3 {
+                d.channels[channel].dad & 0x0FFFFFFF
+            } else {
+                e
+            }
+        } else {
+            d.channels[channel].next_dest = e
+            d.channels[channel].control = control & 0x7FFF
+        }
+        if (control & DMA_IRQ_ON_END) != 0 {
+            d.pending_irq |= dma_irq_bit(channel)
+        }
+        channel += 1
+    }
+}
+
+// Sound FIFO burst: four 32-bit words to a fixed FIFO address.
+pub fn Dma.run_sound_fifo(mut d: Dma, mut bus: Bus, channel: u64) {
+    if channel < 1 || channel > 2 { return }
+    let control = d.channels[channel].control
+    if (control & DMA_ENABLE) == 0 { return }
+    if ((control >> 12) & 3) != 3 { return }
+    if (control & DMA_WORD) == 0 { return }
+    let source = if d.channels[channel].next_source != 0 {
+        d.channels[channel].next_source
+    } else {
+        d.channels[channel].sad & 0x0FFFFFFF
+    }
+    let dest = if d.channels[channel].next_dest != 0 {
+        d.channels[channel].next_dest
+    } else {
+        d.channels[channel].dad
+    }
+    let s = source & 0xFFFFFFFC
+    let target = dest & 0xFFFFFFFC
+    let src_ctrl = (control >> 7) & 3
+    d.channels[channel].runs += 1
+    d.channels[channel].words += 4
+    d.steal_cycles += dma_cost(s, target, true, 4)
+    let cursor = s
+    let i: u64 = 0
+    while i < 4 {
+        let value = bus.read32(cursor)
+        bus.write32(target, value)
+        cursor = dma_step(cursor, src_ctrl, 4)
+        i += 1
+    }
+    d.channels[channel].next_source = cursor
+    d.channels[channel].next_dest = target
+    if (control & DMA_IRQ_ON_END) != 0 {
+        d.pending_irq |= dma_irq_bit(channel)
+    }
+}
+
+// DMA cost in bus cycles, as GbaIo::dma_transfer_cost with the GBA waitstate
+// table from GbaBus::access_cycles.
+pub fn dma_cost(src: u32, dst: u32, word: bool, units: u16) -> u64 {
+    if units == 0 { return 0 }
+    let width: u64 = if word { 4 } else { 2 }
+    let rn = access_cycles(src, width, false)
+    let rs = access_cycles(src, width, true)
+    let wn = access_cycles(dst, width, false)
+    let ws = access_cycles(dst, width, true)
+    let n = units.to_u64()
+    let read = rn + (n - 1) * rs
+    let write = wn + (n - 1) * ws
+    read + write + 2
+}
+
+// Waitstates by bus_region (addr >> 24) and access width, nonsequential then
+// sequential: the table from GbaBus::access_cycles.
+pub fn access_cycles(addr: u32, width: u64, sequential: bool) -> u64 {
+    let bus_region = (addr >> 24) & 0xF
+    let table32 = width == 4
+    let seq: u64 = if sequential { 1 } else { 0 }
+    if !table32 {
+        if seq == 0 {
+            if bus_region == 2 { return 3 }
+            if bus_region >= 8 && bus_region <= 13 { return 5 }
+            if bus_region == 14 { return 5 }
+            return 1
+        }
+        if bus_region == 2 { return 3 }
+        if bus_region >= 8 && bus_region <= 13 { return 3 }
+        if bus_region == 14 { return 5 }
+        return 1
+    }
+    if seq == 0 {
+        if bus_region == 2 { return 6 }
+        if bus_region == 5 || bus_region == 6 { return 2 }
+        if bus_region >= 8 && bus_region <= 13 { return 8 }
+        if bus_region == 14 { return 5 }
+        return 1
+    }
+    if bus_region == 2 { return 6 }
+    if bus_region == 5 || bus_region == 6 { return 2 }
+    if bus_region >= 8 && bus_region <= 13 { return 6 }
+    if bus_region == 14 { return 5 }
+    1
+}
+
+fn dma_word_count(count: u16, channel: u64) -> u16 {
+    if count != 0 { return count }
+    if channel == 3 { return 0x0000 }  // 0x10000 wraps in the 16-bit field
+    0x4000
+}
+
+fn dma_step(addr: u32, ctrl: u16, step: u32) -> u32 {
+    if ctrl == 0 || ctrl == 3 { return addr + step }
+    if ctrl == 1 { return addr - step }
+    addr
+}
+
+fn dma_channel_of(offset: u32) -> Option<u64> {
+    if offset < DMA_FIRST_OFFSET || offset > DMA_LAST_OFFSET { return .None }
+    let rel = offset - DMA_FIRST_OFFSET
+    let channel = rel / 12
+    if channel >= 4 { return .None }
+    let within = rel % 12
+    if within == 9 || within == 11 { return .None }
+    .Some(channel.to_u64())
+}
+
+fn dma_irq_bit(channel: u64) -> u16 {
+    (1 << (8 + channel)).to_u16()
+}

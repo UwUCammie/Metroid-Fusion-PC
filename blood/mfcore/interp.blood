@@ -1,0 +1,386 @@
+namespace mf.core
+
+// ARM / THUMB instruction interpreter: executes one decoded Instr against
+// the CPU state and the memory bus.
+//
+// Port of arm-recomp-core's profiles/armv4t_gba/interpreter.cpp (step(),
+// data processing, branches, single transfers). Block transfers, multiply /
+// swap / PSR transfers and the cycle-cost tables live in sibling modules
+// (arm_block_exec.blood, arm_misc_exec.blood, arm_cycles.blood).
+
+@derive(Copy)
+pub enum StepResult {
+    Normal,           // ran; PC advanced by the instruction width
+    Branched,         // ran; the instruction set PC
+    ExceptionReturn,  // ran an SPSR -> CPSR exception return
+    Swi,              // SWI; caller enters the supervisor vector
+    Undefined,        // architecturally undefined; caller traps
+    NotImplemented,   // op shape not handled
+}
+
+@derive(Copy)
+pub struct StepOutcome {
+    result: StepResult,
+    cycles: u64,
+}
+
+pub fn StepOutcome.result(o: StepOutcome) -> StepResult { o.result }
+pub fn StepOutcome.cycles(o: StepOutcome) -> u64 { o.cycles }
+
+@derive(Copy)
+pub struct OpVal {
+    value: u32,
+    carry: bool,
+}
+
+fn interp_rotr(v: u32, rot: u32) -> u32 {
+    let r = rot & 31
+    if r == 0 { return v }
+    ((v >> r) | (v << (32 - r)))
+}
+
+fn interp_add32(a: u32, b: u32) -> u32 {
+    ((a.to_u64() + b.to_u64()) & 0xFFFFFFFF).to_u32()
+}
+
+fn interp_sub32(a: u32, b: u32) -> u32 {
+    ((a.to_u64() + 0x100000000 - b.to_u64()) & 0xFFFFFFFF).to_u32()
+}
+
+// Evaluate the shifter operand (immediate or shifted register), with the
+// shifter carry-out the C++ interpreter computes.
+pub fn eval_op2(cpu: Cpu, i: Instr) -> OpVal {
+    let o = i.op2()
+    let cpsr = cpu.cpsr()
+    if o.is_imm() {
+        if o.imm_carry() is .Unchanged {
+            return OpVal { value: o.imm_value(), carry: cpsr.c() }
+        }
+        if o.imm_carry() is .Set {
+            return OpVal { value: o.imm_value(), carry: true }
+        }
+        return OpVal { value: o.imm_value(), carry: false }
+    }
+    let rm_index = o.shift_rm()
+    let rm_val = cpu.reg(rm_index, i)
+    if o.shift_by_register() && !i.is_thumb() && rm_index == 15 {
+        rm_val = interp_add32(rm_val, 4)
+    }
+    let count: u32 = 0
+    let zero_encoded = false
+    if o.shift_by_register() {
+        let rs_index = o.shift_amount()
+        let rs_val = if rs_index == 15 {
+            interp_add32(cpu.reg(15, i), 4)
+        } else {
+            cpu.raw_reg(rs_index.to_u64())
+        }
+        count = rs_val & 0xFF
+    } else {
+        count = o.shift_amount().to_u32()
+        zero_encoded = count == 0
+    }
+    let input = if zero_encoded {
+        ShiftInput.encoded(cpsr.c())
+    } else {
+        ShiftInput.registers(cpsr.c())
+    }
+    let sh = do_shift(rm_val, o.shift_kind(), count, input)
+    OpVal { value: sh.value(), carry: sh.carry() }
+}
+
+// Data processing: computes the result and, when `update_flags`, updates
+// cpu's CPSR. Caller decides whether the result is written (TST/TEQ/CMP/CMN
+// do not write Rd).
+pub fn data_processing_result(mut cpu: Cpu, i: Instr, update_flags: bool) -> u32 {
+    let o2 = eval_op2(cpu, i)
+    let op = i.op()
+    let rn: u32 = 0
+    if !(op is .Mov) && !(op is .Mvn) {
+        rn = cpu.reg(i.rn(), i)
+    }
+    let immediate = i.op2().is_imm()
+    if !i.is_thumb() && i.rn() == 15 && !immediate && i.op2().shift_by_register() {
+        rn = interp_add32(rn, 4)
+    }
+    let arithmetic_operand = if i.is_thumb() && i.rn() == 15 && immediate {
+        rn & 0xFFFFFFFC
+    } else {
+        rn
+    }
+    let cpsr = cpu.cpsr()
+    // Arithmetic class: updates N Z C V from the adder.
+    let arith = false
+    let value: u32 = 0
+    let flags = Flags.of(0)
+    if op is .Add || op is .Cmn {
+        let r = add_with_carry(arithmetic_operand, o2.value, false)
+        value = r.value()
+        flags = r.flags()
+        arith = true
+    } else if op is .Sub || op is .Cmp {
+        let r = sub_with_carry(arithmetic_operand, o2.value, true)
+        value = r.value()
+        flags = r.flags()
+        arith = true
+    } else if op is .Adc {
+        let r = add_with_carry(arithmetic_operand, o2.value, cpsr.c())
+        value = r.value()
+        flags = r.flags()
+        arith = true
+    } else if op is .Sbc {
+        let r = sub_with_carry(arithmetic_operand, o2.value, cpsr.c())
+        value = r.value()
+        flags = r.flags()
+        arith = true
+    } else if op is .Rsb {
+        let r = sub_with_carry(o2.value, arithmetic_operand, true)
+        value = r.value()
+        flags = r.flags()
+        arith = true
+    } else if op is .Rsc {
+        let r = sub_with_carry(o2.value, arithmetic_operand, cpsr.c())
+        value = r.value()
+        flags = r.flags()
+        arith = true
+    } else if op is .And || op is .Tst {
+        value = rn & o2.value
+    } else if op is .Eor || op is .Teq {
+        value = rn ^ o2.value
+    } else if op is .Orr {
+        value = rn | o2.value
+    } else if op is .Bic {
+        value = rn & (o2.value ^ 0xFFFFFFFF)
+    } else if op is .Mov {
+        value = o2.value
+    } else if op is .Mvn {
+        value = o2.value ^ 0xFFFFFFFF
+    }
+    if update_flags {
+        if arith {
+            cpu.set_cpsr(cpsr.with_nzcv(flags))
+        } else {
+            cpu.set_cpsr(cpsr.with_nz_result(value).with_c(o2.carry))
+        }
+    }
+    value
+}
+
+fn interp_dp_writes(op: Op) -> bool {
+    if op is .Tst || op is .Teq || op is .Cmp || op is .Cmn { return false }
+    true
+}
+
+fn interp_is_dp(op: Op) -> bool {
+    if op is .And || op is .Eor || op is .Sub || op is .Rsb ||
+        op is .Add || op is .Adc || op is .Sbc || op is .Rsc ||
+        op is .Tst || op is .Teq || op is .Cmp || op is .Cmn ||
+        op is .Orr || op is .Mov || op is .Bic || op is .Mvn {
+        return true
+    }
+    false
+}
+
+// Write a destination register; returns true when Rd was PC (the caller must
+// not auto-advance). THUMB clears bit 0, ARM clears bits 1..0.
+fn write_dest(mut cpu: Cpu, rd: u8, value: u32, i: Instr) -> bool {
+    if rd == 15 {
+        if i.is_thumb() {
+            cpu.set_raw_reg(15, value & 0xFFFFFFFE)
+        } else {
+            cpu.set_raw_reg(15, value & 0xFFFFFFFC)
+        }
+        return true
+    }
+    cpu.set_raw_reg(rd.to_u64(), value)
+    false
+}
+
+@derive(Copy)
+struct TransferResult {
+    wrote_pc: bool,
+    mem_cycles: u64,
+}
+
+// LDR/STR family: address generation, ARMv4T misalignment rules, optional
+// writeback.
+fn execute_transfer(mut cpu: Cpu, mut bus: Bus, i: Instr) -> TransferResult {
+    let mem = i.mem()
+    let base = cpu.reg(i.rn(), i)
+    // THUMB PC-relative addressing forces bits 1..0 of the base to zero.
+    if i.is_thumb() && i.rn() == 15 {
+        base = base & 0xFFFFFFFC
+    }
+    let offset: u32 = 0
+    if mem.by_register() {
+        let rm_val = cpu.raw_reg(mem.reg_rm().to_u64())
+        let zero_encoded = mem.reg_amount() == 0
+        let input = if zero_encoded {
+            ShiftInput.encoded(cpu.cpsr().c())
+        } else {
+            ShiftInput.registers(cpu.cpsr().c())
+        }
+        offset = do_shift(rm_val, mem.reg_kind(), mem.reg_amount().to_u32(), input).value()
+    } else {
+        offset = mem.imm_offset()
+    }
+    let effective = if mem.pre_indexed() {
+        if mem.add() { interp_add32(base, offset) } else { interp_sub32(base, offset) }
+    } else {
+        base
+    }
+    let post = if mem.add() { interp_add32(base, offset) } else { interp_sub32(base, offset) }
+
+    let op = i.op()
+    let access_w: u64 = 4
+    if op is .Ldrb || op is .Strb || op is .Ldrsb { access_w = 1 }
+    if op is .Ldrh || op is .Strh || op is .Ldrsh { access_w = 2 }
+    let mem_cycles = access_cycles(effective, access_w, false)
+
+    let wrote_pc = false
+    let is_load = op is .Ldr || op is .Ldrb || op is .Ldrh || op is .Ldrsb || op is .Ldrsh
+    if is_load {
+        let value: u32 = 0
+        if op is .Ldr {
+            let v = bus.read32(effective & 0xFFFFFFFC)
+            value = interp_rotr(v, (effective & 3) * 8)
+        } else if op is .Ldrb {
+            value = bus.read8(effective).to_u32()
+        } else if op is .Ldrh {
+            if (effective & 1) != 0 {
+                let v = bus.read16(effective & 0xFFFFFFFE).to_u32()
+                value = ((v >> 8) | (v << 24)) & 0xFFFFFFFF
+            } else {
+                value = bus.read16(effective).to_u32()
+            }
+        } else if op is .Ldrsb {
+            value = sign_extend(cpu_bus_byte(bus, effective), 8)
+        } else if op is .Ldrsh {
+            if (effective & 1) != 0 {
+                value = sign_extend(bus.read8(effective).to_u32(), 8)
+            } else {
+                value = sign_extend(bus.read16(effective).to_u32(), 16)
+            }
+        }
+        wrote_pc = write_dest(mut cpu, i.rd(), value, i)
+    } else {
+        let val: u32 = 0
+        if i.rd() == 15 {
+            val = interp_add32(i.pc(), 12)
+        } else {
+            val = cpu.raw_reg(i.rd().to_u64())
+        }
+        if op is .Str {
+            bus.write32(effective & 0xFFFFFFFC, val)
+        } else if op is .Strb {
+            bus.write8(effective, (val & 0xFF).to_u8())
+        } else if op is .Strh {
+            bus.write16(effective & 0xFFFFFFFE, (val & 0xFFFF).to_u16())
+        }
+    }
+
+    // Writeback: skipped when a load's Rd is also the base register.
+    if mem.writeback() && !(i.rn() == i.rd() && is_load) {
+        let wb_value = if mem.pre_indexed() { effective } else { post }
+        cpu.set_raw_reg(i.rn().to_u64(), wb_value)
+    }
+    TransferResult { wrote_pc, mem_cycles }
+}
+
+fn cpu_bus_byte(bus: Bus, addr: u32) -> u32 {
+    bus.read8(addr).to_u32()
+}
+
+// Execute one decoded instruction.
+pub fn interp_step(mut cpu: Cpu, mut bus: Bus, i: Instr) -> StepOutcome {
+    let width: u64 = if i.is_thumb() { 2 } else { 4 }
+    let cpsr = cpu.cpsr()
+    if !cond_holds(i.cond(), Flags.from_cpsr(cpsr.word())) {
+        cpu.set_raw_reg(15, interp_add32(cpu.raw_reg(15), width.to_u32()))
+        return StepOutcome { result: .Normal, cycles: 1 }
+    }
+    if i.is_undefined() {
+        return StepOutcome { result: .Undefined, cycles: 1 }
+    }
+
+    let op = i.op()
+    let wrote_pc = false
+    let exception_returned = false
+    let mem_cycles: u64 = 0
+    let extra_cycles: u64 = 0
+
+    if interp_is_dp(op) {
+        let returns = i.set_flags() && i.rd() == 15 && is_priv_non_system(cpsr.mode())
+        let result = data_processing_result(mut cpu, i, i.set_flags() && !returns)
+        if interp_dp_writes(op) {
+            if returns {
+                exception_return(mut cpu, result)
+                wrote_pc = true
+                exception_returned = true
+            } else {
+                wrote_pc = write_dest(mut cpu, i.rd(), result, i)
+            }
+        }
+    } else if op is .B {
+        cpu.set_raw_reg(15, i.target())
+        wrote_pc = true
+    } else if op is .Bl {
+        cpu.set_raw_reg(14, interp_add32(i.pc(), width.to_u32()))
+        cpu.set_raw_reg(15, i.target())
+        wrote_pc = true
+    } else if op is .BlPrefix {
+        cpu.set_raw_reg(14, i.target())
+    } else if op is .BlSuffix {
+        let target = interp_add32(cpu.raw_reg(14), i.imm()) & 0xFFFFFFFE
+        cpu.set_raw_reg(14, interp_add32(i.pc(), 2) | 1)
+        cpu.set_raw_reg(15, target)
+        wrote_pc = true
+    } else if op is .Bx {
+        let target = cpu.reg(i.rm(), i)
+        cpu.set_cpsr(cpu.cpsr().with_t((target & 1) != 0))
+        cpu.set_raw_reg(15, target & 0xFFFFFFFE)
+        wrote_pc = true
+    } else if op is .Ldr || op is .Str || op is .Ldrb || op is .Strb ||
+              op is .Ldrh || op is .Strh || op is .Ldrsb || op is .Ldrsh {
+        let tr = execute_transfer(mut cpu, mut bus, i)
+        wrote_pc = tr.wrote_pc
+        mem_cycles = tr.mem_cycles
+    } else if op is .Ldm || op is .Stm {
+        let be = exec_block(mut cpu, mut bus, i)
+        wrote_pc = be.wrote_pc()
+        exception_returned = be.exception_returned()
+        mem_cycles = be.mem_cycles()
+    } else if op is .Mul || op is .Mla {
+        extra_cycles += exec_multiply(mut cpu, i)
+    } else if op is .Umull || op is .Umlal || op is .Smull || op is .Smlal {
+        extra_cycles += exec_multiply_long(mut cpu, i)
+    } else if op is .Swp || op is .Swpb {
+        exec_swap(mut cpu, mut bus, i)
+    } else if op is .Mrs {
+        exec_mrs(mut cpu, i)
+    } else if op is .Msr {
+        exec_msr(mut cpu, i)
+    } else if op is .Swi {
+        return StepOutcome { result: .Swi, cycles: instr_cycle_base(op) }
+    } else {
+        return StepOutcome { result: .NotImplemented, cycles: 1 }
+    }
+
+    let branch_op = op is .B || op is .Bl || op is .Bx || op is .BlPrefix || op is .BlSuffix
+    let cycles = instr_cycle_base(op) + mem_cycles + extra_cycles
+    if i.op2() is .Shifted && i.op2().shift_by_register() {
+        cycles += 1
+    }
+    if wrote_pc && !branch_op {
+        cycles += 2
+    }
+
+    if exception_returned {
+        return StepOutcome { result: .ExceptionReturn, cycles }
+    }
+    if !wrote_pc {
+        cpu.set_raw_reg(15, interp_add32(cpu.raw_reg(15), width.to_u32()))
+        return StepOutcome { result: .Normal, cycles }
+    }
+    StepOutcome { result: .Branched, cycles }
+}

@@ -1,0 +1,149 @@
+namespace mf.core
+
+// Parity tests for music_store.blood against src/mf_music.cpp's reader/writer.
+
+test "empty text is enabled with no replacements" {
+    let s = Store.parse("")
+    assert s.is_enabled()
+    assert (s.path(4) ?? "") == ""
+    assert s.trim(4).is_default()
+}
+
+test "every accepted off spelling disables the overlay" {
+    let offs: Vec<str> = ["0", "off", "OFF", "Off", "false", "False", "no", "No", "disabled", "Disabled"]
+    for i in 0..offs.len() {
+        let s = Store.parse("[Options]\nenabled = ${offs[i]}\n")
+        assert !s.is_enabled()
+    }
+    let ons: Vec<str> = ["1", "on", "yes", "true", "", "2"]
+    for i in 0..ons.len() {
+        let s = Store.parse("[Options]\nenabled = ${ons[i]}\n")
+        assert s.is_enabled()
+    }
+}
+
+test "a file without [Options] is enabled, like the C++ default" {
+    let s = Store.parse("[Music]\n4 = /a.ogg\n")
+    assert s.is_enabled()
+    assert (s.path(4) ?? "") == "/a.ogg"
+}
+
+test "music entries: numeric keys, quotes, junk and bounds" {
+    let text = "[Music]\n"
+    std.text.push(mut text, "4 = \"/a b.ogg\"\n")
+    std.text.push(mut text, "5 = 'c.ogg'\n")
+    std.text.push(mut text, "6 = \n")
+    std.text.push(mut text, "7 = /d.ogg extra\n")
+    std.text.push(mut text, "junk = x\n")
+    std.text.push(mut text, "900 = /x.ogg\n")
+    std.text.push(mut text, "004 = /lead.ogg\n")
+    let s = Store.parse(text)
+    assert (s.path(4) ?? "") == "/lead.ogg"
+    assert (s.path(5) ?? "") == "c.ogg"
+    assert (s.path(6) ?? "") == ""
+    assert (s.path(7) ?? "") == "/d.ogg extra"
+    assert (s.path(900) ?? "") == ""
+    assert s.count() == 3
+}
+
+test "trims: clamping, signed values and unknown fields" {
+    let text = "[MusicTrim]\n"
+    std.text.push(mut text, "4.volume = 250\n")
+    std.text.push(mut text, "4.loop_start = 1200\n")
+    std.text.push(mut text, "4.loop_end = 45000\n")
+    std.text.push(mut text, "5.volume = -5\n")
+    std.text.push(mut text, "6.bogus = 3\n")
+    std.text.push(mut text, "7.volume = text\n")
+    let s = Store.parse(text)
+    assert s.trim(4).volume_percent() == 200
+    assert s.trim(4).loop_start() == 1200
+    assert s.trim(4).loop_end() == 45000
+    assert s.trim(5).volume_percent() == 0
+    assert s.trim(6).is_default()
+    assert s.trim(7).is_default()
+}
+
+test "set and clear" {
+    let s = Store.new()
+    s.set_path(4, "  \"/a.ogg\"  ")
+    assert (s.path(4) ?? "") == "/a.ogg"
+    s.set_path(4, "")
+    assert (s.path(4) ?? "") == ""
+    s.set_path(TRACK_COUNT, "/x.ogg")
+    assert (s.path(TRACK_COUNT) ?? "") == ""
+    s.set_trim(4, 100, 0, 0)
+    assert s.trim(4).is_default()
+    s.set_trim(4, 101, 0, 0)
+    assert s.trim(4).volume_percent() == 101
+}
+
+test "render matches the C++ layout and round-trips" {
+    let s = Store.new()
+    s.set_path(4, "/music/a.ogg")
+    s.set_path(100, "/sfx/b.ogg")
+    s.set_trim(4, 150, 1200, 45000)
+    s.set_enabled(false)
+    let text = s.to_text()
+    assert text.starts_with("; Metroid Fusion custom music and sound effect replacements.\n")
+    assert text.contains("[Options]\n")
+    assert text.contains("enabled = 0\n")
+    assert text.contains("[Music]\n4 = /music/a.ogg\n100 = /sfx/b.ogg\n")
+    assert text.contains("[MusicTrim]\n")
+    assert text.contains("4.volume = 150\n")
+    assert text.contains("4.loop_start = 1200\n")
+    assert text.contains("4.loop_end = 45000\n")
+    let back = Store.parse(text)
+    assert !back.is_enabled()
+    assert (back.path(4) ?? "") == "/music/a.ogg"
+    assert (back.path(100) ?? "") == "/sfx/b.ogg"
+    assert back.trim(4).volume_percent() == 150
+    assert back.trim(4).loop_start() == 1200
+    assert back.trim(4).loop_end() == 45000
+    assert back.to_text() == text
+}
+
+test "switching off keeps every configured replacement" {
+    let s = Store.new()
+    s.set_path(4, "/a.ogg")
+    s.set_enabled(false)
+    let back = Store.parse(s.to_text())
+    assert (back.path(4) ?? "") == "/a.ogg"
+    assert !back.is_enabled()
+}
+
+test "no [MusicTrim] section when every trim is default" {
+    let s = Store.new()
+    s.set_path(4, "/a.ogg")
+    assert !s.to_text().contains("[MusicTrim]")
+}
+
+test "BOM, CRLF and comments are skipped" {
+    let bom = std.text.from_utf8_slice([239, 187, 191])?
+    let text = "$bom; note\r\n[Options]\r\nenabled = no\r\n\r\n[Music]\r\n4 = /a.ogg\r\n"
+    let s = Store.parse(text)
+    assert !s.is_enabled()
+    assert (s.path(4) ?? "") == "/a.ogg"
+}
+
+test "missing file loads defaults" {
+    provide { std.sys.MemFs } {
+        let s = Store.load("does-not-exist.ini")
+        assert s.is_enabled()
+        assert (s.path(4) ?? "") == ""
+    }
+}
+
+test "save and load round-trip through the file system" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("music.ini", "[Music]\n4 = /a.ogg\n")?
+        let s = Store.load("music.ini")
+        assert (s.path(4) ?? "") == "/a.ogg"
+        s.set_enabled(false)
+        s.set_path(5, "/b.ogg")
+        s.save("music.ini")?
+        let back = Store.load("music.ini")
+        assert !back.is_enabled()
+        assert (back.path(4) ?? "") == "/a.ogg"
+        assert (back.path(5) ?? "") == "/b.ogg"
+    }
+}

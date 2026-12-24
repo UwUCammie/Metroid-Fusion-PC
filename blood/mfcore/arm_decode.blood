@@ -1,0 +1,571 @@
+namespace mf.core
+
+// ARM-state instruction decoder.
+//
+// Port of arm-recomp-core's profiles/armv4t_gba/arm_decode.cpp: the same
+// dispatch order, encoding shapes and decoded fields. Encodings ARMv4T leaves
+// undefined decode as `Op.Undefined`, as the C++ does.
+
+@derive(Copy)
+pub enum Op {
+    And, Eor, Sub, Rsb, Add, Adc, Sbc, Rsc,
+    Tst, Teq, Cmp, Cmn, Orr, Mov, Bic, Mvn,
+    B, Bl, Bx,
+    Ldr, Str, Ldrb, Strb, Ldrh, Strh, Ldrsb, Ldrsh,
+    Ldm, Stm,
+    Swp, Swpb,
+    Mul, Mla, Umull, Umlal, Smull, Smlal,
+    Mrs, Msr,
+    Swi,
+    BlPrefix, BlSuffix,
+    Undefined,
+}
+
+// Shifter carry state for an immediate operand: 0, 1, or "keep CPSR.C".
+@derive(Copy)
+pub enum ImmCarry {
+    Clear,
+    Set,
+    Unchanged,
+}
+
+@derive(Copy)
+pub enum Op2 {
+    Imm { value: u32, carry: ImmCarry },
+    Shifted { rm: u8, kind: ShiftType, by_register: bool, amount: u8 },
+}
+
+pub fn Op2.is_imm(o: Op2) -> bool {
+    if o is .Imm { return true }
+    false
+}
+
+pub fn Op2.imm_value(o: Op2) -> u32 {
+    if o is .Imm { return o.value }
+    0
+}
+
+pub fn Op2.imm_carry(o: Op2) -> ImmCarry {
+    if o is .Imm { return o.carry }
+    .Unchanged
+}
+
+pub fn Op2.shift_rm(o: Op2) -> u8 {
+    if o is .Shifted { return o.rm }
+    0
+}
+
+pub fn Op2.shift_kind(o: Op2) -> ShiftType {
+    if o is .Shifted { return o.kind }
+    .LSL
+}
+
+pub fn Op2.shift_by_register(o: Op2) -> bool {
+    if o is .Shifted { return o.by_register }
+    false
+}
+
+pub fn Op2.shift_amount(o: Op2) -> u8 {
+    if o is .Shifted { return o.amount }
+    0
+}
+
+@derive(Copy)
+pub struct Mem {
+    pre_indexed: bool,
+    add: bool,
+    writeback: bool,
+    byte_access: bool,
+    by_register: bool,
+    imm_offset: u32,
+    reg_rm: u8,
+    reg_kind: ShiftType,
+    reg_amount: u8,
+}
+
+pub fn Mem.pre_indexed(m: Mem) -> bool { m.pre_indexed }
+pub fn Mem.add(m: Mem) -> bool { m.add }
+pub fn Mem.writeback(m: Mem) -> bool { m.writeback }
+pub fn Mem.byte_access(m: Mem) -> bool { m.byte_access }
+pub fn Mem.by_register(m: Mem) -> bool { m.by_register }
+pub fn Mem.imm_offset(m: Mem) -> u32 { m.imm_offset }
+pub fn Mem.reg_rm(m: Mem) -> u8 { m.reg_rm }
+pub fn Mem.reg_kind(m: Mem) -> ShiftType { m.reg_kind }
+pub fn Mem.reg_amount(m: Mem) -> u8 { m.reg_amount }
+
+@derive(Copy)
+pub struct Block {
+    pre_indexed: bool,
+    add: bool,
+    s_bit: bool,
+    writeback: bool,
+    load: bool,
+    list: u16,
+}
+
+pub fn Block.pre_indexed(b: Block) -> bool { b.pre_indexed }
+pub fn Block.add(b: Block) -> bool { b.add }
+pub fn Block.s_bit(b: Block) -> bool { b.s_bit }
+pub fn Block.writeback(b: Block) -> bool { b.writeback }
+pub fn Block.load(b: Block) -> bool { b.load }
+pub fn Block.list(b: Block) -> u16 { b.list }
+
+@derive(Copy)
+pub struct Psr {
+    spsr: bool,
+    mask: u8,
+}
+
+pub fn Psr.spsr(p: Psr) -> bool { p.spsr }
+pub fn Psr.mask(p: Psr) -> u8 { p.mask }
+
+@derive(Copy)
+pub struct Instr {
+    op: Op,
+    cond: Cond,
+    set_flags: bool,
+    rn: u8,
+    rd: u8,
+    rs: u8,
+    rm: u8,
+    op2: Op2,
+    mem: Mem,
+    block: Block,
+    psr: Psr,
+    target: u32,
+    branch: bool,
+    call: bool,
+    ret: bool,
+    pc_writing: bool,
+    indirect: bool,
+    undefined: bool,
+    thumb: bool,
+    imm: u32,
+    raw: u32,
+    pc: u32,
+}
+
+pub fn Instr.op(i: Instr) -> Op { i.op }
+pub fn Instr.cond(i: Instr) -> Cond { i.cond }
+pub fn Instr.set_flags(i: Instr) -> bool { i.set_flags }
+pub fn Instr.rn(i: Instr) -> u8 { i.rn }
+pub fn Instr.rd(i: Instr) -> u8 { i.rd }
+pub fn Instr.rs(i: Instr) -> u8 { i.rs }
+pub fn Instr.rm(i: Instr) -> u8 { i.rm }
+pub fn Instr.op2(i: Instr) -> Op2 { i.op2 }
+pub fn Instr.mem(i: Instr) -> Mem { i.mem }
+pub fn Instr.block(i: Instr) -> Block { i.block }
+pub fn Instr.psr(i: Instr) -> Psr { i.psr }
+pub fn Instr.target(i: Instr) -> u32 { i.target }
+pub fn Instr.is_branch(i: Instr) -> bool { i.branch }
+pub fn Instr.is_call(i: Instr) -> bool { i.call }
+pub fn Instr.is_return(i: Instr) -> bool { i.ret }
+pub fn Instr.is_pc_writing(i: Instr) -> bool { i.pc_writing }
+pub fn Instr.is_indirect(i: Instr) -> bool { i.indirect }
+pub fn Instr.is_undefined(i: Instr) -> bool { i.undefined }
+pub fn Instr.is_thumb(i: Instr) -> bool { i.thumb }
+pub fn Instr.imm(i: Instr) -> u32 { i.imm }
+pub fn Instr.raw(i: Instr) -> u32 { i.raw }
+pub fn Instr.pc(i: Instr) -> u32 { i.pc }
+
+
+// Short mnemonic, for diagnostics and a disassembly view.
+pub fn op_name(o: Op) -> str {
+    if o is .And { return "and" }
+    if o is .Eor { return "eor" }
+    if o is .Sub { return "sub" }
+    if o is .Rsb { return "rsb" }
+    if o is .Add { return "add" }
+    if o is .Adc { return "adc" }
+    if o is .Sbc { return "sbc" }
+    if o is .Rsc { return "rsc" }
+    if o is .Tst { return "tst" }
+    if o is .Teq { return "teq" }
+    if o is .Cmp { return "cmp" }
+    if o is .Cmn { return "cmn" }
+    if o is .Orr { return "orr" }
+    if o is .Mov { return "mov" }
+    if o is .Bic { return "bic" }
+    if o is .Mvn { return "mvn" }
+    if o is .B { return "b" }
+    if o is .Bl { return "bl" }
+    if o is .Bx { return "bx" }
+    if o is .Ldr { return "ldr" }
+    if o is .Str { return "str" }
+    if o is .Ldrb { return "ldrb" }
+    if o is .Strb { return "strb" }
+    if o is .Ldrh { return "ldrh" }
+    if o is .Strh { return "strh" }
+    if o is .Ldrsb { return "ldrsb" }
+    if o is .Ldrsh { return "ldrsh" }
+    if o is .Ldm { return "ldm" }
+    if o is .Stm { return "stm" }
+    if o is .Swp { return "swp" }
+    if o is .Swpb { return "swpb" }
+    if o is .Mul { return "mul" }
+    if o is .Mla { return "mla" }
+    if o is .Umull { return "umull" }
+    if o is .Umlal { return "umlal" }
+    if o is .Smull { return "smull" }
+    if o is .Smlal { return "smlal" }
+    if o is .Mrs { return "mrs" }
+    if o is .Msr { return "msr" }
+    if o is .Swi { return "swi" }
+    if o is .BlPrefix { return "bl" }
+    if o is .BlSuffix { return "bl!" }
+    "undefined"
+}
+
+fn zero_instr(word: u32, pc: u32) -> Instr {
+    Instr {
+        op: .Undefined,
+        cond: cond_of(word >> 28),
+        set_flags: false,
+        rn: 0, rd: 0, rs: 0, rm: 0,
+        op2: .Imm { value: 0, carry: .Unchanged },
+        mem: Mem {
+            pre_indexed: false, add: false, writeback: false, byte_access: false,
+            by_register: false, imm_offset: 0, reg_rm: 0, reg_kind: .LSL, reg_amount: 0,
+        },
+        block: Block {
+            pre_indexed: false, add: false, s_bit: false, writeback: false, load: false, list: 0,
+        },
+        psr: Psr { spsr: false, mask: 0 },
+        target: 0,
+        branch: false, call: false, ret: false, pc_writing: false, indirect: false,
+        undefined: false, thumb: false, imm: 0, raw: word, pc,
+    }
+}
+
+// Bit field [hi:lo].
+fn field(word: u32, hi: u32, lo: u32) -> u32 {
+    (word >> lo) & ((1 << (hi - lo + 1)) - 1)
+}
+
+fn bit_at(word: u32, at: u32) -> bool {
+    ((word >> at) & 1) != 0
+}
+
+// 8-bit immediate rotated right by 2 * rot4, with the carry it produces.
+fn expand_imm(encoded: u32) -> Op2 {
+    let imm8 = encoded & 0xFF
+    let rot = (encoded >> 8) & 0xF
+    if rot == 0 {
+        return .Imm { value: imm8, carry: .Unchanged }
+    }
+    let shift = rot * 2
+    let r = (imm8 >> shift) | (imm8 << (32 - shift))
+    let carry = if (r & 0x80000000) != 0 { ImmCarry.Set } else { ImmCarry.Clear }
+    .Imm { value: r, carry }
+}
+
+fn decode_op2(word: u32) -> Op2 {
+    if bit_at(word, 25) {
+        return expand_imm(field(word, 11, 0))
+    }
+    let rm = field(word, 3, 0).to_u8()
+    let kind_n = field(word, 6, 5)
+    let mut_kind = shift_kind_of(kind_n)
+    if bit_at(word, 4) {
+        return .Shifted {
+            rm,
+            kind: mut_kind,
+            by_register: true,
+            amount: field(word, 11, 8).to_u8(),
+        }
+    }
+    let amount = field(word, 11, 7).to_u8()
+    if mut_kind is .ROR && amount == 0 {
+        mut_kind = .RRX
+    }
+    .Shifted { rm, kind: mut_kind, by_register: false, amount }
+}
+
+fn shift_kind_of(n: u32) -> ShiftType {
+    if n == 0 { return .LSL }
+    if n == 1 { return .LSR }
+    if n == 2 { return .ASR }
+    .ROR
+}
+
+fn dp_op(n: u32) -> Op {
+    if n == 0 { return .And }
+    if n == 1 { return .Eor }
+    if n == 2 { return .Sub }
+    if n == 3 { return .Rsb }
+    if n == 4 { return .Add }
+    if n == 5 { return .Adc }
+    if n == 6 { return .Sbc }
+    if n == 7 { return .Rsc }
+    if n == 8 { return .Tst }
+    if n == 9 { return .Teq }
+    if n == 10 { return .Cmp }
+    if n == 11 { return .Cmn }
+    if n == 12 { return .Orr }
+    if n == 13 { return .Mov }
+    if n == 14 { return .Bic }
+    .Mvn
+}
+
+fn writes_pc(op: Op) -> bool {
+    if op is .Mov || op is .Mvn || op is .Add || op is .Sub ||
+        op is .And || op is .Eor || op is .Orr || op is .Bic ||
+        op is .Adc || op is .Sbc || op is .Rsb || op is .Rsc {
+        return true
+    }
+    false
+}
+
+fn decode_data_processing(word: u32, pc: u32) -> Instr {
+    let i = zero_instr(word, pc)
+    let op = dp_op(field(word, 24, 21))
+    i.op = op
+    i.set_flags = bit_at(word, 20)
+    i.rn = field(word, 19, 16).to_u8()
+    i.rd = field(word, 15, 12).to_u8()
+    i.op2 = decode_op2(word)
+    if i.rd == 15 && writes_pc(op) {
+        i.pc_writing = true
+        i.branch = true
+        i.indirect = true
+    }
+    i
+}
+
+fn decode_branch(word: u32, pc: u32) -> Instr {
+    let i = zero_instr(word, pc)
+    let link = bit_at(word, 24)
+    let raw = field(word, 23, 0)
+    let offset = sign_extend(raw << 2, 26)
+    i.op = if link { .Bl } else { .B }
+    i.call = link
+    // The offset is already sign-extended to 32 bits; add it modulo 2^32.
+    i.target = ((pc.to_u64() + 8 + offset.to_u64()) & 0xFFFFFFFF).to_u32()
+    i.branch = true
+    i
+}
+
+fn decode_branch_exchange(word: u32, pc: u32) -> Instr {
+    let i = zero_instr(word, pc)
+    i.op = .Bx
+    i.rm = field(word, 3, 0).to_u8()
+    i.branch = true
+    i.indirect = true
+    if i.rm == 14 { i.ret = true }
+    i
+}
+
+fn decode_single_data_transfer(word: u32, pc: u32) -> Instr {
+    let i = zero_instr(word, pc)
+    let load = bit_at(word, 20)
+    let byte = bit_at(word, 22)
+    if load {
+        i.op = if byte { .Ldrb } else { .Ldr }
+    } else {
+        i.op = if byte { .Strb } else { .Str }
+    }
+    i.rn = field(word, 19, 16).to_u8()
+    i.rd = field(word, 15, 12).to_u8()
+    i.mem.pre_indexed = bit_at(word, 24)
+    i.mem.add = bit_at(word, 23)
+    i.mem.writeback = bit_at(word, 21) || !i.mem.pre_indexed
+    i.mem.byte_access = byte
+    i.mem.by_register = bit_at(word, 25)
+    if i.mem.by_register {
+        i.mem.reg_rm = field(word, 3, 0).to_u8()
+        i.mem.reg_kind = shift_kind_of(field(word, 6, 5))
+        i.mem.reg_amount = field(word, 11, 7).to_u8()
+        if i.mem.reg_kind is .ROR && i.mem.reg_amount == 0 {
+            i.mem.reg_kind = .RRX
+        }
+    } else {
+        i.mem.imm_offset = field(word, 11, 0)
+    }
+    if load && i.rd == 15 {
+        i.pc_writing = true
+        i.branch = true
+        i.indirect = true
+    }
+    i
+}
+
+fn decode_halfword_transfer(word: u32, pc: u32) -> Instr {
+    let i = zero_instr(word, pc)
+    let load = bit_at(word, 20)
+    let sh = field(word, 6, 5)
+    if load {
+        if sh == 1 {
+            i.op = .Ldrh
+        } else if sh == 2 {
+            i.op = .Ldrsb
+        } else if sh == 3 {
+            i.op = .Ldrsh
+        } else {
+            return decode_undefined(word, pc)
+        }
+    } else {
+        if sh != 1 { return decode_undefined(word, pc) }
+        i.op = .Strh
+    }
+    i.rn = field(word, 19, 16).to_u8()
+    i.rd = field(word, 15, 12).to_u8()
+    i.mem.pre_indexed = bit_at(word, 24)
+    i.mem.add = bit_at(word, 23)
+    i.mem.writeback = bit_at(word, 21) || !i.mem.pre_indexed
+    let imm_offset = bit_at(word, 22)
+    i.mem.by_register = !imm_offset
+    if imm_offset {
+        i.mem.imm_offset = (field(word, 11, 8) << 4) | field(word, 3, 0)
+    } else {
+        i.mem.reg_rm = field(word, 3, 0).to_u8()
+        i.mem.reg_kind = .LSL
+        i.mem.reg_amount = 0
+    }
+    i
+}
+
+fn decode_block_data_transfer(word: u32, pc: u32) -> Instr {
+    let i = zero_instr(word, pc)
+    let load = bit_at(word, 20)
+    i.op = if load { .Ldm } else { .Stm }
+    i.rn = field(word, 19, 16).to_u8()
+    i.block.pre_indexed = bit_at(word, 24)
+    i.block.add = bit_at(word, 23)
+    i.block.s_bit = bit_at(word, 22)
+    i.block.writeback = bit_at(word, 21)
+    i.block.load = load
+    i.block.list = field(word, 15, 0).to_u16()
+    if load && ((i.block.list & 0x8000) != 0 || i.block.list == 0) {
+        i.pc_writing = true
+        i.branch = true
+        i.indirect = true
+        i.ret = true
+    }
+    i
+}
+
+fn decode_swap(word: u32, pc: u32) -> Instr {
+    let i = zero_instr(word, pc)
+    i.op = if bit_at(word, 22) { .Swpb } else { .Swp }
+    i.rn = field(word, 19, 16).to_u8()
+    i.rd = field(word, 15, 12).to_u8()
+    i.rm = field(word, 3, 0).to_u8()
+    i
+}
+
+fn decode_multiply(word: u32, pc: u32) -> Instr {
+    let i = zero_instr(word, pc)
+    let acc = bit_at(word, 21)
+    i.op = if acc { .Mla } else { .Mul }
+    i.set_flags = bit_at(word, 20)
+    i.rd = field(word, 19, 16).to_u8()
+    i.rn = field(word, 15, 12).to_u8()
+    i.rs = field(word, 11, 8).to_u8()
+    i.rm = field(word, 3, 0).to_u8()
+    i
+}
+
+fn decode_multiply_long(word: u32, pc: u32) -> Instr {
+    let i = zero_instr(word, pc)
+    let sign = bit_at(word, 22)
+    let acc = bit_at(word, 21)
+    if sign {
+        i.op = if acc { .Smlal } else { .Smull }
+    } else {
+        i.op = if acc { .Umlal } else { .Umull }
+    }
+    i.set_flags = bit_at(word, 20)
+    i.rd = field(word, 19, 16).to_u8()
+    i.rn = field(word, 15, 12).to_u8()
+    i.rs = field(word, 11, 8).to_u8()
+    i.rm = field(word, 3, 0).to_u8()
+    i
+}
+
+fn decode_psr_transfer(word: u32, pc: u32) -> Instr {
+    let i = zero_instr(word, pc)
+    let to_psr = bit_at(word, 21)
+    i.psr.spsr = bit_at(word, 22)
+    if !to_psr {
+        i.op = .Mrs
+        i.rd = field(word, 15, 12).to_u8()
+        return i
+    }
+    i.op = .Msr
+    i.psr.mask = field(word, 19, 16).to_u8()
+    if bit_at(word, 25) {
+        i.op2 = decode_op2(word)
+    } else {
+        i.op2 = .Shifted {
+            rm: field(word, 3, 0).to_u8(),
+            kind: .LSL,
+            by_register: false,
+            amount: 0,
+        }
+    }
+    i
+}
+
+fn decode_software_interrupt(word: u32, pc: u32) -> Instr {
+    let i = zero_instr(word, pc)
+    i.op = .Swi
+    i.imm = field(word, 23, 0)
+    i.target = i.imm
+    i
+}
+
+fn decode_undefined(word: u32, pc: u32) -> Instr {
+    let i = zero_instr(word, pc)
+    i.op = .Undefined
+    i.undefined = true
+    i
+}
+
+// Decode one ARM instruction word at `pc`.
+pub fn decode_arm(word: u32, pc: u32) -> Instr {
+    if (word & 0x0FFFFFF0) == 0x012FFF10 {
+        return decode_branch_exchange(word, pc)
+    }
+    if field(word, 27, 25) == 0b101 {
+        return decode_branch(word, pc)
+    }
+    if field(word, 27, 24) == 0b1111 {
+        return decode_software_interrupt(word, pc)
+    }
+    if field(word, 27, 25) == 0b100 {
+        return decode_block_data_transfer(word, pc)
+    }
+    if field(word, 27, 26) == 0b01 {
+        if bit_at(word, 25) && bit_at(word, 4) {
+            return decode_undefined(word, pc)
+        }
+        return decode_single_data_transfer(word, pc)
+    }
+    if field(word, 27, 26) == 0b00 {
+        if !bit_at(word, 25) {
+            let low8 = field(word, 7, 4)
+            if low8 == 0b1001 {
+                let top5 = field(word, 27, 23)
+                if top5 == 0 {
+                    return decode_multiply(word, pc)
+                }
+                if top5 == 1 {
+                    return decode_multiply_long(word, pc)
+                }
+                if top5 == 2 && field(word, 21, 20) == 0 {
+                    return decode_swap(word, pc)
+                }
+            }
+            if bit_at(word, 7) && bit_at(word, 4) {
+                return decode_halfword_transfer(word, pc)
+            }
+        }
+        let opcode4 = field(word, 24, 21)
+        let s_bit = bit_at(word, 20)
+        if !s_bit && (opcode4 == 8 || opcode4 == 10 || opcode4 == 9 || opcode4 == 11) {
+            return decode_psr_transfer(word, pc)
+        }
+        return decode_data_processing(word, pc)
+    }
+    decode_undefined(word, pc)
+}

@@ -1,0 +1,129 @@
+namespace mf.core
+
+// GBA interrupt controller and HALT state.
+//
+// Modelled from GBATEK and the behaviour gbarecomp relies on: IE at 0x200,
+// IF at 0x202 (write-1-to-clear), IME at 0x208 (bit 0), HALTCNT at 0x301.
+// The CPU takes an IRQ at 0x18 when IME && (IE & IF) != 0; HALT waits for
+// an asserted IRQ and wakes with the port's fixed wake delay.
+
+pub const IRQ_IE: u32 = 0x200
+pub const IRQ_IF: u32 = 0x202
+pub const IRQ_IME: u32 = 0x208
+pub const IRQ_HALTCNT: u32 = 0x301
+
+pub const IRQ_VECTOR: u32 = 0x18
+pub const WAKE_DELAY_CYCLES: u32 = 7
+
+pub const IRQ_VBLANK: u16 = 1 << 0
+pub const IRQ_HBLANK: u16 = 1 << 1
+pub const IRQ_VCOUNT: u16 = 1 << 2
+pub const IRQ_TIMER0: u16 = 1 << 3
+pub const IRQ_DMA0: u16 = 1 << 8
+pub const IRQ_KEYPAD: u16 = 1 << 12
+
+@derive(Copy)
+pub struct Irq {
+    enabled: u16,   // IE
+    flags: u16,     // IF: pending requests
+    master: bool,   // IME
+    halted: bool,
+    stopped: bool,
+}
+
+pub fn Irq.new() -> Irq {
+    Irq { enabled: 0, flags: 0, master: false, halted: false, stopped: false }
+}
+
+pub fn Irq.enabled(i: Irq) -> u16 { i.enabled }
+pub fn Irq.flags(i: Irq) -> u16 { i.flags }
+pub fn Irq.master(i: Irq) -> bool { i.master }
+pub fn Irq.is_halted(i: Irq) -> bool { i.halted }
+pub fn Irq.is_stopped(i: Irq) -> bool { i.stopped }
+
+// IE & IF: the bits the CPU would service (before IME).
+pub fn Irq.pending(i: Irq) -> u16 {
+    i.enabled & i.flags
+}
+
+// Whether the IRQ line is asserted right now.
+pub fn Irq.asserted(i: Irq) -> bool {
+    i.master && i.pending() != 0
+}
+
+// A device raises its bits in IF.
+pub fn Irq.request(mut i: Irq, bits: u16) {
+    i.flags |= bits
+}
+
+// IF is write-1-to-clear; IE is a plain store.
+pub fn Irq.acknowledge(mut i: Irq, bits: u16) {
+    i.flags &= (bits ^ 0xFFFF)
+}
+
+pub fn Irq.read16(i: Irq, offset: u32) -> u16 {
+    if offset == IRQ_IE { return i.enabled }
+    if offset == IRQ_IF { return i.flags }
+    if offset == IRQ_IME { return if i.master { 1 } else { 0 } }
+    0
+}
+
+// IO writes; HALTCNT takes a byte write (0 = HALT, 0x80 = STOP).
+pub fn Irq.write16(mut i: Irq, offset: u32, value: u16) {
+    if offset == IRQ_IE {
+        i.enabled = value
+        return
+    }
+    if offset == IRQ_IF {
+        i.flags &= (value ^ 0xFFFF)
+        return
+    }
+    if offset == IRQ_IME {
+        i.master = (value & 1) != 0
+        return
+    }
+    if offset == IRQ_HALTCNT {
+        i.halt((value & 0xFF).to_u8())
+    }
+}
+
+// HALTCNT write: 0x00 halts until an IRQ, 0x80 stops (treated as a deeper
+// halt). Everything else leaves the CPU running.
+pub fn Irq.halt(mut i: Irq, value: u8) {
+    if value == 0 {
+        i.halted = true
+        i.stopped = false
+    } else if value == 0x80 {
+        i.stopped = true
+    }
+}
+
+// Clearing HALT/STOP when an assertable IRQ arrives; returns the wake delay
+// in cycles (0 when the CPU was not sleeping).
+pub fn Irq.wake(mut i: Irq) -> u32 {
+    let _ = i
+    if !i.halted && !i.stopped { return 0 }
+    if !i.asserted() { return 0 }
+    i.halted = false
+    i.stopped = false
+    WAKE_DELAY_CYCLES
+}
+
+// The lowest pending bit index (0..13), the order the BIOS handler uses.
+pub fn Irq.lowest_pending(i: Irq) -> Option<u64> {
+    let pending = i.pending()
+    if pending == 0 { return .None }
+    let bit: u64 = 0
+    while bit < 16 {
+        if (pending & (1 << bit).to_u16()) != 0 { return .Some(bit) }
+        bit += 1
+    }
+    .None
+}
+
+// Acknowledge every pending enabled bit (what the BIOS IRQ handler does
+// after dispatching).
+pub fn Irq.acknowledge_pending(mut i: Irq) {
+    let pending = i.pending()
+    i.flags &= (pending ^ 0xFFFF)
+}

@@ -1,0 +1,236 @@
+namespace mf.core
+
+// Tests for thumb_decode.blood. Encodings other than the two ADD-address
+// forms come straight from LLVM's Thumb assembler; those two are hand-encoded
+// from the format (1010 SP Rd imm8).
+
+test "thumb: shift by immediate" {
+    let lsl = decode_thumb(0x00C8, 0x08000000)
+    assert lsl.op() is .Mov
+    assert lsl.is_thumb()
+    assert lsl.set_flags()
+    assert lsl.rd() == 0
+    assert lsl.op2().shift_rm() == 1
+    assert lsl.op2().shift_kind() is .LSL
+    assert lsl.op2().shift_amount() == 3
+    let lsr = decode_thumb(0x0808, 0x08000000)
+    assert lsr.op2().shift_kind() is .LSR
+    assert lsr.op2().shift_amount() == 0    // encoded LSR #32 as #0
+    let asr = decode_thumb(0x115A, 0x08000000)
+    assert asr.rd() == 2
+    assert asr.op2().shift_rm() == 3
+    assert asr.op2().shift_kind() is .ASR
+    assert asr.op2().shift_amount() == 5
+}
+
+test "thumb: add and subtract forms" {
+    let add_imm = decode_thumb(0x1DC8, 0x08000000)
+    assert add_imm.op() is .Add
+    assert add_imm.rd() == 0
+    assert add_imm.rn() == 1
+    assert add_imm.op2().is_imm()
+    assert add_imm.op2().imm_value() == 7
+    let sub_reg = decode_thumb(0x1A88, 0x08000000)
+    assert sub_reg.op() is .Sub
+    assert sub_reg.op2().shift_rm() == 2
+    let add_reg = decode_thumb(0x1888, 0x08000000)
+    assert add_reg.op() is .Add
+    assert add_reg.op2().shift_rm() == 2
+}
+
+test "thumb: ALU immediate" {
+    let mov = decode_thumb(0x2005, 0x08000000)
+    assert mov.op() is .Mov
+    assert mov.op2().imm_value() == 5
+    assert mov.rd() == 0
+    let cmp = decode_thumb(0x2805, 0x08000000)
+    assert cmp.op() is .Cmp
+    assert cmp.rn() == 0
+    let add = decode_thumb(0x3005, 0x08000000)
+    assert add.op() is .Add
+    let sub = decode_thumb(0x3805, 0x08000000)
+    assert sub.op() is .Sub
+}
+
+test "thumb: ALU register forms" {
+    assert decode_thumb(0x4008, 0x08000000).op() is .And
+    assert decode_thumb(0x4048, 0x08000000).op() is .Eor
+    assert decode_thumb(0x4148, 0x08000000).op() is .Adc
+    assert decode_thumb(0x4188, 0x08000000).op() is .Sbc
+    assert decode_thumb(0x4208, 0x08000000).op() is .Tst
+    assert decode_thumb(0x4288, 0x08000000).op() is .Cmp
+    assert decode_thumb(0x42C8, 0x08000000).op() is .Cmn
+    assert decode_thumb(0x4308, 0x08000000).op() is .Orr
+    assert decode_thumb(0x4388, 0x08000000).op() is .Bic
+    assert decode_thumb(0x43C8, 0x08000000).op() is .Mvn
+    // The four shift-by-register ops: Rd shifted by Rs.
+    let lsl = decode_thumb(0x4088, 0x08000000)
+    assert lsl.op() is .Mov
+    assert lsl.op2().shift_by_register()
+    assert lsl.op2().shift_rm() == 0
+    assert lsl.op2().shift_amount() == 1
+    assert lsl.op2().shift_kind() is .LSL
+    assert decode_thumb(0x40C8, 0x08000000).op2().shift_kind() is .LSR
+    assert decode_thumb(0x4108, 0x08000000).op2().shift_kind() is .ASR
+    assert decode_thumb(0x41C8, 0x08000000).op2().shift_kind() is .ROR
+    // NEG is RSB Rd, Rs, #0.
+    let neg = decode_thumb(0x4248, 0x08000000)
+    assert neg.op() is .Rsb
+    assert neg.rn() == 1
+    assert neg.op2().is_imm()
+    assert neg.op2().imm_value() == 0
+    // MUL keeps rd/rs as the operands.
+    let mul = decode_thumb(0x4348, 0x08000000)
+    assert mul.op() is .Mul
+    assert mul.rm() == 0
+    assert mul.rs() == 1
+}
+
+test "thumb: high-register ops and BX" {
+    let add = decode_thumb(0x4440, 0x08000000)
+    assert add.op() is .Add
+    assert add.rd() == 0
+    assert add.op2().shift_rm() == 8
+    assert !add.set_flags()
+    let cmp = decode_thumb(0x4540, 0x08000000)
+    assert cmp.op() is .Cmp
+    assert cmp.set_flags()
+    let mov = decode_thumb(0x4640, 0x08000000)
+    assert mov.op() is .Mov
+    assert mov.op2().shift_rm() == 8
+    assert !mov.set_flags()
+    let bx = decode_thumb(0x4770, 0x08000000)
+    assert bx.op() is .Bx
+    assert bx.rm() == 14
+    assert bx.is_return()
+    assert bx.is_branch()
+    assert bx.is_indirect()
+}
+
+test "thumb: PC-relative and immediate loads and stores" {
+    let pc_load = decode_thumb(0x4801, 0x08000000)
+    assert pc_load.op() is .Ldr
+    assert pc_load.rd() == 0
+    assert pc_load.rn() == 15
+    assert pc_load.mem().imm_offset() == 4
+    let ldr = decode_thumb(0x6888, 0x08000000)
+    assert ldr.op() is .Ldr
+    assert ldr.rn() == 1
+    assert ldr.mem().imm_offset() == 8
+    let strb = decode_thumb(0x7088, 0x08000000)
+    assert strb.op() is .Strb
+    assert strb.mem().imm_offset() == 2
+    let ldrb = decode_thumb(0x5C88, 0x08000000)
+    assert ldrb.op() is .Ldrb
+    assert ldrb.mem().by_register()
+    assert ldrb.mem().reg_rm() == 2
+}
+
+test "thumb: register-offset and halfword forms" {
+    let str = decode_thumb(0x5088, 0x08000000)
+    assert str.op() is .Str
+    assert str.rn() == 1
+    assert str.mem().by_register()
+    assert str.mem().reg_rm() == 2
+    assert decode_thumb(0x5A88, 0x08000000).op() is .Ldrh
+    assert decode_thumb(0x5688, 0x08000000).op() is .Ldrsb
+    assert decode_thumb(0x5E88, 0x08000000).op() is .Ldrsh
+    assert decode_thumb(0x5288, 0x08000000).op() is .Strh
+    let ldrh_imm = decode_thumb(0x88C8, 0x08000000)
+    assert ldrh_imm.op() is .Ldrh
+    assert ldrh_imm.mem().imm_offset() == 6
+    assert decode_thumb(0x80C8, 0x08000000).op() is .Strh
+}
+
+test "thumb: SP-relative loads, stores and SP adjust" {
+    let ldr = decode_thumb(0x9802, 0x08000000)
+    assert ldr.op() is .Ldr
+    assert ldr.rn() == 13
+    assert ldr.mem().imm_offset() == 8
+    let str = decode_thumb(0x9001, 0x08000000)
+    assert str.op() is .Str
+    assert str.mem().imm_offset() == 4
+    let add_sp = decode_thumb(0xB002, 0x08000000)
+    assert add_sp.op() is .Add
+    assert add_sp.rd() == 13
+    assert add_sp.op2().imm_value() == 8
+    let sub_sp = decode_thumb(0xB081, 0x08000000)
+    assert sub_sp.op() is .Sub
+    assert sub_sp.op2().imm_value() == 4
+}
+
+test "thumb: load-address forms" {
+    // add r0, pc, #16: 1010 0 Rd imm8, imm8 = 4
+    let pc = decode_thumb(0xA004, 0x08000000)
+    assert pc.op() is .Add
+    assert pc.rn() == 15
+    assert pc.rd() == 0
+    assert pc.op2().imm_value() == 16
+    // add r0, sp, #16: 1010 1 Rd imm8
+    let sp = decode_thumb(0xA804, 0x08000000)
+    assert sp.op() is .Add
+    assert sp.rn() == 13
+    assert sp.op2().imm_value() == 16
+}
+
+test "thumb: push, pop and multiple transfers" {
+    let push = decode_thumb(0xB50F, 0x08000000)
+    assert push.op() is .Stm
+    assert push.rn() == 13
+    assert push.block().pre_indexed()
+    assert !push.block().add()
+    assert push.block().writeback()
+    assert push.block().list() == 0x400F
+    let pop = decode_thumb(0xBD0F, 0x08000000)
+    assert pop.op() is .Ldm
+    assert !pop.block().pre_indexed()
+    assert pop.block().add()
+    assert pop.block().list() == 0x800F
+    assert pop.is_return()
+    assert pop.is_pc_writing()
+    let ldm = decode_thumb(0xC905, 0x08000000)
+    assert ldm.op() is .Ldm
+    assert ldm.rn() == 1
+    assert ldm.block().list() == 0x0005
+    assert ldm.block().add()
+    assert !ldm.block().pre_indexed()
+    assert ldm.block().writeback()
+    assert decode_thumb(0xC105, 0x08000000).op() is .Stm
+}
+
+test "thumb: branches and SWI" {
+    // beq +8: 1101 0000 imm8, imm8 = 2 -> 0xD002
+    let beq = decode_thumb(0xD002, 0x08000000)
+    assert beq.op() is .B
+    assert beq.cond() is .EQ
+    assert beq.target() == 0x08000008
+    assert beq.is_branch()
+    // b +8: 11100 imm11, imm11 = 2 -> 0xE002
+    let b = decode_thumb(0xE002, 0x08000000)
+    assert b.op() is .B
+    assert b.cond() is .AL
+    assert b.target() == 0x08000008   // PC+4, then imm11=2 halfwords
+    // swi 0x12
+    let swi = decode_thumb(0xDF12, 0x08000000)
+    assert swi.op() is .Swi
+    assert swi.imm() == 0x12
+}
+
+test "thumb: BL halves" {
+    let upper = decode_thumb(0xF7FF, 0x08000000)
+    assert upper.op() is .BlPrefix
+    assert upper.is_call()
+    assert upper.is_branch()
+    let lower = decode_thumb(0xFFFE, 0x08000002)
+    assert lower.op() is .BlSuffix
+    assert lower.is_call()
+    assert lower.imm() == 0xFFC   // imm11 << 1
+}
+
+test "thumb: undefined formats" {
+    // 010 with bit 12 clear but not a known shape: 0x4200 is TST, so use a
+    // 1011 misc encoding with no assigned meaning: 0xB100
+    assert decode_thumb(0xB100, 0x08000000).is_undefined()
+    // BLX space (bits 12..11 = 01) is ARMv5+.
+    assert decode_thumb(0xE800, 0x08000000).is_undefined()
+}

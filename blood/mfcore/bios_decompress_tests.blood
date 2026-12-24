@@ -1,0 +1,604 @@
+namespace mf.core
+
+// Tests for bios_decompress.blood: parity with the C++ HLE bodies in
+// gbarecomp/src/runtime/bios_hle.cpp (CpuSet, CpuFastSet, LZ77, Huffman,
+// RL, Diff filters and BitUnPack).
+
+fn bios_dc_bus() -> Bus {
+    let bios = std.bytes.Bytes.new()
+    let rom = std.bytes.Bytes.new()
+    Bus.new(bios.view_of(), rom.view_of(), 0)
+}
+
+// ── CpuSet / CpuFastSet ────────────────────────────────────────────────────
+
+test "bios decompress: CpuSet 16-bit copy" {
+    let cpu = Cpu.new()
+    let bus = bios_dc_bus()
+    bus.write16(0x02000000, 0x1122)
+    bus.write16(0x02000002, 0x3344)
+    bus.write16(0x02000004, 0x5566)
+    bus.write16(0x02000006, 0x7788)
+    cpu.set_raw_reg(0, 0x02000000)
+    cpu.set_raw_reg(1, 0x02001000)
+    cpu.set_raw_reg(2, 4)
+    cpu.set_raw_reg(3, 0xDEADBEEF)
+    do_cpu_set(mut cpu, mut bus)
+    assert bus.read16(0x02001000) == 0x1122
+    assert bus.read16(0x02001002) == 0x3344
+    assert bus.read16(0x02001004) == 0x5566
+    assert bus.read16(0x02001006) == 0x7788
+    assert bus.read16(0x02001008) == 0
+    assert bus.read16(0x02000000) == 0x1122
+    assert bus.read16(0x02000006) == 0x7788
+    assert cpu.raw_reg(0) == 0x02000000
+    assert cpu.raw_reg(1) == 0x02001000
+    assert cpu.raw_reg(2) == 4
+    assert cpu.raw_reg(3) == 0xDEADBEEF
+}
+
+test "bios decompress: CpuSet 32-bit copy" {
+    let cpu = Cpu.new()
+    let bus = bios_dc_bus()
+    bus.write32(0x02000100, 0xDEADBEEF)
+    bus.write32(0x02000104, 0xCAFEBABE)
+    bus.write32(0x02000108, 0x01020304)
+    cpu.set_raw_reg(0, 0x02000100)
+    cpu.set_raw_reg(1, 0x02001200)
+    cpu.set_raw_reg(2, 3 | (1 << 26))
+    do_cpu_set(mut cpu, mut bus)
+    assert bus.read32(0x02001200) == 0xDEADBEEF
+    assert bus.read32(0x02001204) == 0xCAFEBABE
+    assert bus.read32(0x02001208) == 0x01020304
+    assert bus.read32(0x0200120C) == 0
+    assert cpu.raw_reg(0) == 0x02000100
+    assert cpu.raw_reg(1) == 0x02001200
+    assert cpu.raw_reg(2) == (3 | (1 << 26))
+}
+
+test "bios decompress: CpuSet fixed source fill leaves source unchanged" {
+    let cpu = Cpu.new()
+    let bus = bios_dc_bus()
+    bus.write16(0x02000200, 0xABCD)
+    bus.write16(0x02000202, 0x1111)
+    cpu.set_raw_reg(0, 0x02000200)
+    cpu.set_raw_reg(1, 0x02001400)
+    cpu.set_raw_reg(2, 5 | (1 << 24))
+    do_cpu_set(mut cpu, mut bus)
+    assert bus.read16(0x02001400) == 0xABCD
+    assert bus.read16(0x02001402) == 0xABCD
+    assert bus.read16(0x02001404) == 0xABCD
+    assert bus.read16(0x02001406) == 0xABCD
+    assert bus.read16(0x02001408) == 0xABCD
+    assert bus.read16(0x0200140A) == 0
+    assert bus.read16(0x02000200) == 0xABCD
+    assert bus.read16(0x02000202) == 0x1111
+    assert cpu.raw_reg(0) == 0x02000200
+    assert cpu.raw_reg(1) == 0x02001400
+
+    // 32-bit fixed-source fill
+    bus.write32(0x02000210, 0x55667788)
+    bus.write32(0x02000214, 0x99AABBCC)
+    cpu.set_raw_reg(0, 0x02000210)
+    cpu.set_raw_reg(1, 0x02001500)
+    cpu.set_raw_reg(2, 2 | (1 << 24) | (1 << 26))
+    do_cpu_set(mut cpu, mut bus)
+    assert bus.read32(0x02001500) == 0x55667788
+    assert bus.read32(0x02001504) == 0x55667788
+    assert bus.read32(0x02001508) == 0
+    assert bus.read32(0x02000210) == 0x55667788
+    assert bus.read32(0x02000214) == 0x99AABBCC
+    assert cpu.raw_reg(0) == 0x02000210
+    assert cpu.raw_reg(1) == 0x02001500
+}
+
+test "bios decompress: CpuFastSet word copy and fill" {
+    let cpu = Cpu.new()
+    let bus = bios_dc_bus()
+    bus.write32(0x02000000, 0x11111111)
+    bus.write32(0x02000004, 0x22222222)
+    bus.write32(0x02000008, 0x33333333)
+    bus.write32(0x0200000C, 0x44444444)
+    cpu.set_raw_reg(0, 0x02000000)
+    cpu.set_raw_reg(1, 0x02001000)
+    cpu.set_raw_reg(2, 4)
+    cpu.set_raw_reg(3, 0x12345678)
+    do_cpu_fast_set(mut cpu, mut bus)
+    assert bus.read32(0x02001000) == 0x11111111
+    assert bus.read32(0x02001004) == 0x22222222
+    assert bus.read32(0x02001008) == 0x33333333
+    assert bus.read32(0x0200100C) == 0x44444444
+    assert bus.read32(0x02001010) == 0
+    assert cpu.raw_reg(0) == 0x02000000
+    assert cpu.raw_reg(1) == 0x02001000
+    assert cpu.raw_reg(3) == 0x12345678
+
+    // Fixed-source fill, three words.
+    bus.write32(0x02000100, 0xA5A5A5A5)
+    cpu.set_raw_reg(0, 0x02000100)
+    cpu.set_raw_reg(1, 0x02001200)
+    cpu.set_raw_reg(2, 3 | (1 << 24))
+    do_cpu_fast_set(mut cpu, mut bus)
+    assert bus.read32(0x02001200) == 0xA5A5A5A5
+    assert bus.read32(0x02001204) == 0xA5A5A5A5
+    assert bus.read32(0x02001208) == 0xA5A5A5A5
+    assert bus.read32(0x0200120C) == 0
+    assert bus.read32(0x02000100) == 0xA5A5A5A5
+    assert cpu.raw_reg(0) == 0x02000100
+    assert cpu.raw_reg(1) == 0x02001200
+}
+
+// ── LZ77 ───────────────────────────────────────────────────────────────────
+
+test "bios decompress: LZ77 width 1 literals and back-reference" {
+    let cpu = Cpu.new()
+    let bus = bios_dc_bus()
+    bus.write32(0x02000000, 0x00000600)   // size 6
+    bus.write8(0x02000004, 0x10)          // flags: lit, lit, lit, backref
+    bus.write8(0x02000005, 0x41)
+    bus.write8(0x02000006, 0x42)
+    bus.write8(0x02000007, 0x43)
+    bus.write8(0x02000008, 0x00)          // block hi: len-3 = 0
+    bus.write8(0x02000009, 0x02)          // block lo: disp-1 = 2
+    cpu.set_raw_reg(0, 0x02000000)
+    cpu.set_raw_reg(1, 0x02001000)
+    cpu.set_raw_reg(2, 0xCAFEBABE)
+    cpu.set_raw_reg(3, 0x12345678)
+    let cycles = do_un_lz77(mut cpu, mut bus, 1)
+    assert cycles == 192
+    assert bus.read8(0x02001000) == 0x41
+    assert bus.read8(0x02001001) == 0x42
+    assert bus.read8(0x02001002) == 0x43
+    assert bus.read8(0x02001003) == 0x41
+    assert bus.read8(0x02001004) == 0x42
+    assert bus.read8(0x02001005) == 0x43
+    assert bus.read8(0x02001006) == 0
+    assert cpu.raw_reg(0) == 0x0200000A
+    assert cpu.raw_reg(1) == 0x02001006
+    assert cpu.raw_reg(2) == 0xCAFEBABE
+    assert cpu.raw_reg(3) == 0
+}
+
+test "bios decompress: LZ77 width 2 halfword packing" {
+    let cpu = Cpu.new()
+    let bus = bios_dc_bus()
+    bus.write32(0x02000000, 0x00000600)
+    bus.write8(0x02000004, 0x10)
+    bus.write8(0x02000005, 0x34)
+    bus.write8(0x02000006, 0x12)
+    bus.write8(0x02000007, 0x56)
+    bus.write8(0x02000008, 0x00)
+    bus.write8(0x02000009, 0x02)
+    cpu.set_raw_reg(0, 0x02000000)
+    cpu.set_raw_reg(1, 0x02001000)
+    cpu.set_raw_reg(3, 0x12345678)
+    let cycles = do_un_lz77(mut cpu, mut bus, 2)
+    assert cycles == 204
+    assert bus.read16(0x02001000) == 0x1234
+    assert bus.read16(0x02001002) == 0x3456
+    assert bus.read16(0x02001004) == 0x5612
+    assert bus.read16(0x02001006) == 0
+    assert bus.read8(0x02001000) == 0x34
+    assert bus.read8(0x02001001) == 0x12
+    assert bus.read8(0x02001002) == 0x56
+    assert bus.read8(0x02001003) == 0x34
+    assert bus.read8(0x02001004) == 0x12
+    assert bus.read8(0x02001005) == 0x56
+    assert cpu.raw_reg(0) == 0x0200000A
+    assert cpu.raw_reg(1) == 0x02001006
+    assert cpu.raw_reg(3) == 0
+}
+
+test "bios decompress: LZ77 width 2 odd dest writes halfwords at dest xor 1" {
+    let cpu = Cpu.new()
+    let bus = bios_dc_bus()
+    bus.write32(0x02000000, 0x00000600)
+    bus.write8(0x02000004, 0x10)
+    bus.write8(0x02000005, 0x34)
+    bus.write8(0x02000006, 0x12)
+    bus.write8(0x02000007, 0x56)
+    bus.write8(0x02000008, 0x00)
+    bus.write8(0x02000009, 0x02)
+    cpu.set_raw_reg(0, 0x02000000)
+    cpu.set_raw_reg(1, 0x02001001)
+    cpu.set_raw_reg(3, 0x12345678)
+    let cycles = do_un_lz77(mut cpu, mut bus, 2)
+    assert cycles == 204
+    // Starting odd, each pair is written at the even address dest^1.
+    assert bus.read8(0x02001000) == 0x00
+    assert bus.read8(0x02001001) == 0x34
+    assert bus.read8(0x02001002) == 0x12
+    assert bus.read8(0x02001003) == 0x56
+    assert bus.read8(0x02001004) == 0x34
+    assert bus.read8(0x02001005) == 0x12
+    assert bus.read8(0x02001006) == 0
+    assert cpu.raw_reg(0) == 0x0200000A
+    assert cpu.raw_reg(1) == 0x02001007
+    assert cpu.raw_reg(3) == 0
+}
+
+test "bios decompress: LZ77 back-reference overrun still copies and guards remaining" {
+    let cpu = Cpu.new()
+    let bus = bios_dc_bus()
+    bus.write32(0x02000000, 0x00000200)   // declared size 2
+    bus.write8(0x02000004, 0x40)          // literal, then backref
+    bus.write8(0x02000005, 0x41)
+    bus.write8(0x02000006, 0x20)          // len-3 = 2 -> 5 bytes
+    bus.write8(0x02000007, 0x00)          // disp-1 = 0 -> disp 1
+    cpu.set_raw_reg(0, 0x02000000)
+    cpu.set_raw_reg(1, 0x02001000)
+    let cycles = do_un_lz77(mut cpu, mut bus, 1)
+    // 20 + 3*14 + 2*18 + 5*10 = 148
+    assert cycles == 148
+    assert bus.read8(0x02001000) == 0x41
+    assert bus.read8(0x02001001) == 0x41
+    assert bus.read8(0x02001002) == 0x41
+    assert bus.read8(0x02001003) == 0x41
+    assert bus.read8(0x02001004) == 0x41
+    assert bus.read8(0x02001005) == 0x41
+    assert bus.read8(0x02001006) == 0
+    assert cpu.raw_reg(0) == 0x02000008
+    assert cpu.raw_reg(1) == 0x02001006
+    assert cpu.raw_reg(3) == 0
+}
+
+// ── Huffman ────────────────────────────────────────────────────────────────
+
+test "bios decompress: Huffman 4-bit tree decodes a word" {
+    let cpu = Cpu.new()
+    let bus = bios_dc_bus()
+    bus.write32(0x02000000, 0x00000404)   // size 4, bits 4
+    bus.write8(0x02000004, 1)             // tree size (1<<1)+1 = 3
+    bus.write8(0x02000005, 0xC0)          // root: LTerm | RTerm, offset 0
+    bus.write8(0x02000006, 0x01)          // left leaf value
+    bus.write8(0x02000007, 0x02)          // right leaf value
+    bus.write32(0x02000008, 0xAAAAAAAA)   // bitstream: 1,0,1,0,...
+    cpu.set_raw_reg(0, 0x02000000)
+    cpu.set_raw_reg(1, 0x02001000)
+    cpu.set_raw_reg(2, 0x11223344)
+    cpu.set_raw_reg(3, 0x55667788)
+    do_un_huffman(mut cpu, mut bus)
+    assert bus.read32(0x02001000) == 0x12121212
+    assert bus.read8(0x02001000) == 0x12
+    assert bus.read8(0x02001001) == 0x12
+    assert bus.read8(0x02001002) == 0x12
+    assert bus.read8(0x02001003) == 0x12
+    assert bus.read8(0x02001004) == 0
+    assert cpu.raw_reg(0) == 0x0200000C
+    assert cpu.raw_reg(1) == 0x02001004
+    assert cpu.raw_reg(2) == 0x11223344
+    assert cpu.raw_reg(3) == 0x55667788
+}
+
+test "bios decompress: Huffman bits 0 means 8 and tree descent" {
+    let cpu = Cpu.new()
+    let bus = bios_dc_bus()
+    bus.write32(0x02000000, 0x00000400)   // size 4, bits field 0 -> 8
+    bus.write8(0x02000004, 2)             // tree size (2<<1)+1 = 5
+    bus.write8(0x02000005, 0x80)          // root: LTerm, right descends
+    bus.write8(0x02000006, 0xA1)          // left leaf
+    bus.write8(0x02000007, 0xC0)          // right child: LTerm | RTerm
+    bus.write8(0x02000008, 0xB2)          // child left leaf
+    bus.write8(0x02000009, 0xC3)          // child right leaf
+    bus.write32(0x0200000A, 0x58000000)   // bits: 0, 1,0, 1,1, 0
+    cpu.set_raw_reg(0, 0x02000000)
+    cpu.set_raw_reg(1, 0x02001000)
+    do_un_huffman(mut cpu, mut bus)
+    assert bus.read32(0x02001000) == 0xA1C3B2A1
+    assert bus.read8(0x02001000) == 0xA1
+    assert bus.read8(0x02001001) == 0xB2
+    assert bus.read8(0x02001002) == 0xC3
+    assert bus.read8(0x02001003) == 0xA1
+    assert cpu.raw_reg(0) == 0x0200000E
+    assert cpu.raw_reg(1) == 0x02001004
+}
+
+test "bios decompress: Huffman rejects unaligned bits without touching registers" {
+    let cpu = Cpu.new()
+    let bus = bios_dc_bus()
+    bus.write32(0x02000000, 0x00000403)   // bits 3 -> 32 % 3 != 0
+    bus.write32(0x02001000, 0xFFFFFFFF)
+    cpu.set_raw_reg(0, 0x02000001)        // unaligned; must stay unchanged
+    cpu.set_raw_reg(1, 0x02001000)
+    cpu.set_raw_reg(2, 0x12345678)
+    cpu.set_raw_reg(3, 0x87654321)
+    do_un_huffman(mut cpu, mut bus)
+    assert cpu.raw_reg(0) == 0x02000001
+    assert cpu.raw_reg(1) == 0x02001000
+    assert cpu.raw_reg(2) == 0x12345678
+    assert cpu.raw_reg(3) == 0x87654321
+    assert bus.read32(0x02001000) == 0xFFFFFFFF
+
+    bus.write32(0x02000000, 0x00000401)   // bits 1 is also rejected
+    do_un_huffman(mut cpu, mut bus)
+    assert cpu.raw_reg(0) == 0x02000001
+    assert cpu.raw_reg(1) == 0x02001000
+    assert bus.read32(0x02001000) == 0xFFFFFFFF
+}
+
+// ── RL ─────────────────────────────────────────────────────────────────────
+
+test "bios decompress: RL width 1 literals repeat and zero padding" {
+    let cpu = Cpu.new()
+    let bus = bios_dc_bus()
+    bus.write32(0x02000000, 0x00000600)   // size 6
+    bus.write8(0x02000004, 0x01)          // literal run of 2
+    bus.write8(0x02000005, 0x41)
+    bus.write8(0x02000006, 0x42)
+    bus.write8(0x02000007, 0x81)          // repeat: (0x81 & 0x7F) + 3 = 4
+    bus.write8(0x02000008, 0x43)
+    cpu.set_raw_reg(0, 0x02000000)
+    cpu.set_raw_reg(1, 0x02001000)
+    cpu.set_raw_reg(2, 0x11112222)
+    cpu.set_raw_reg(3, 0x33334444)
+    do_un_rl(mut cpu, mut bus, 1)
+    assert bus.read8(0x02001000) == 0x41
+    assert bus.read8(0x02001001) == 0x42
+    assert bus.read8(0x02001002) == 0x43
+    assert bus.read8(0x02001003) == 0x43
+    assert bus.read8(0x02001004) == 0x43
+    assert bus.read8(0x02001005) == 0x43
+    assert bus.read8(0x02001006) == 0
+    assert bus.read8(0x02001007) == 0
+    assert bus.read8(0x02001008) == 0
+    assert cpu.raw_reg(0) == 0x02000009
+    assert cpu.raw_reg(1) == 0x02001008
+    assert cpu.raw_reg(2) == 0x11112222
+    assert cpu.raw_reg(3) == 0x33334444
+}
+
+test "bios decompress: RL width 2 literals repeat and zero padding" {
+    let cpu = Cpu.new()
+    let bus = bios_dc_bus()
+    bus.write32(0x02000000, 0x00000600)
+    bus.write8(0x02000004, 0x01)
+    bus.write8(0x02000005, 0x34)
+    bus.write8(0x02000006, 0x12)
+    bus.write8(0x02000007, 0x81)
+    bus.write8(0x02000008, 0x56)
+    cpu.set_raw_reg(0, 0x02000000)
+    cpu.set_raw_reg(1, 0x02001000)
+    cpu.set_raw_reg(3, 0x33334444)
+    do_un_rl(mut cpu, mut bus, 2)
+    assert bus.read16(0x02001000) == 0x1234
+    assert bus.read16(0x02001002) == 0x5656
+    assert bus.read16(0x02001004) == 0x5656
+    assert bus.read16(0x02001006) == 0x0000
+    assert bus.read16(0x02001008) == 0
+    assert cpu.raw_reg(0) == 0x02000009
+    assert cpu.raw_reg(1) == 0x02001008
+    assert cpu.raw_reg(3) == 0x33334444
+}
+
+test "bios decompress: RL width 2 odd dest and odd padding edge" {
+    let cpu = Cpu.new()
+    let bus = bios_dc_bus()
+    bus.write32(0x02000000, 0x00000300)   // size 3
+    bus.write8(0x02000004, 0x00)          // literal run of 1
+    bus.write8(0x02000005, 0xAB)
+    bus.write8(0x02000006, 0x80)          // repeat: 0 + 3 = 3, truncated by size
+    bus.write8(0x02000007, 0xCD)
+    cpu.set_raw_reg(0, 0x02000000)
+    cpu.set_raw_reg(1, 0x02001001)
+    do_un_rl(mut cpu, mut bus, 2)
+    assert bus.read8(0x02001000) == 0x00
+    assert bus.read8(0x02001001) == 0xAB
+    assert bus.read8(0x02001002) == 0xCD
+    assert bus.read8(0x02001003) == 0xCD
+    assert bus.read16(0x02001004) == 0x0000
+    assert bus.read8(0x02001006) == 0
+    assert cpu.raw_reg(0) == 0x02000008
+    assert cpu.raw_reg(1) == 0x02001006
+}
+
+// ── Diff filters ───────────────────────────────────────────────────────────
+
+test "bios decompress: filter 8 to 8 cumulative sums" {
+    let cpu = Cpu.new()
+    let bus = bios_dc_bus()
+    bus.write32(0x02000000, 0x00000400)
+    bus.write8(0x02000004, 0x10)
+    bus.write8(0x02000005, 0x20)
+    bus.write8(0x02000006, 0xF0)
+    bus.write8(0x02000007, 0x05)
+    cpu.set_raw_reg(0, 0x02000000)
+    cpu.set_raw_reg(1, 0x02001000)
+    cpu.set_raw_reg(2, 0x11111111)
+    cpu.set_raw_reg(3, 0x22222222)
+    do_un_filter(mut cpu, mut bus, 1, 1)
+    assert bus.read8(0x02001000) == 0x10
+    assert bus.read8(0x02001001) == 0x30
+    assert bus.read8(0x02001002) == 0x20
+    assert bus.read8(0x02001003) == 0x25
+    assert bus.read8(0x02001004) == 0
+    assert cpu.raw_reg(0) == 0x02000008
+    assert cpu.raw_reg(1) == 0x02001004
+    assert cpu.raw_reg(2) == 0x11111111
+    assert cpu.raw_reg(3) == 0x22222222
+}
+
+test "bios decompress: filter 8 to 16 VRAM pairs" {
+    let cpu = Cpu.new()
+    let bus = bios_dc_bus()
+    bus.write32(0x02000000, 0x00000400)
+    bus.write8(0x02000004, 0x01)
+    bus.write8(0x02000005, 0x02)
+    bus.write8(0x02000006, 0x03)
+    bus.write8(0x02000007, 0x04)
+    cpu.set_raw_reg(0, 0x02000000)
+    cpu.set_raw_reg(1, 0x02001000)
+    do_un_filter(mut cpu, mut bus, 1, 2)
+    assert bus.read16(0x02001000) == 0x0301
+    assert bus.read16(0x02001002) == 0x0A06
+    assert bus.read16(0x02001004) == 0
+    assert bus.read8(0x02001000) == 0x01
+    assert bus.read8(0x02001001) == 0x03
+    assert bus.read8(0x02001002) == 0x06
+    assert bus.read8(0x02001003) == 0x0A
+    assert cpu.raw_reg(0) == 0x02000008
+    assert cpu.raw_reg(1) == 0x02001004
+}
+
+test "bios decompress: filter 16 to 16 wrapping cumulative sums" {
+    let cpu = Cpu.new()
+    let bus = bios_dc_bus()
+    bus.write32(0x02000000, 0x00000600)
+    bus.write16(0x02000004, 0x0001)
+    bus.write16(0x02000006, 0xFFFF)
+    bus.write16(0x02000008, 0x0102)
+    cpu.set_raw_reg(0, 0x02000000)
+    cpu.set_raw_reg(1, 0x02001000)
+    do_un_filter(mut cpu, mut bus, 2, 2)
+    assert bus.read16(0x02001000) == 0x0001
+    assert bus.read16(0x02001002) == 0x0000
+    assert bus.read16(0x02001004) == 0x0102
+    assert bus.read16(0x02001006) == 0
+    assert cpu.raw_reg(0) == 0x0200000A
+    assert cpu.raw_reg(1) == 0x02001006
+}
+
+test "bios decompress: filter masks source to word alignment" {
+    let cpu = Cpu.new()
+    let bus = bios_dc_bus()
+    bus.write32(0x02000000, 0x00000200)
+    bus.write8(0x02000004, 0x05)
+    bus.write8(0x02000005, 0x03)
+    cpu.set_raw_reg(0, 0x02000001)        // unaligned source: header is at &~3
+    cpu.set_raw_reg(1, 0x02001000)
+    do_un_filter(mut cpu, mut bus, 1, 1)
+    assert bus.read8(0x02001000) == 0x05
+    assert bus.read8(0x02001001) == 0x08
+    assert bus.read8(0x02001002) == 0
+    assert cpu.raw_reg(0) == 0x02000006
+    assert cpu.raw_reg(1) == 0x02001002
+}
+
+// ── BitUnPack ──────────────────────────────────────────────────────────────
+
+test "bios decompress: BitUnPack 1 to 8 no bias" {
+    let cpu = Cpu.new()
+    let bus = bios_dc_bus()
+    bus.write8(0x02000000, 0xB2)          // bits LSB first: 0,1,0,0,1,1,0,1
+    bus.write16(0x02000200, 1)            // source length
+    bus.write8(0x02000202, 1)             // source width
+    bus.write8(0x02000203, 8)             // dest width
+    bus.write32(0x02000204, 0)            // bias
+    cpu.set_raw_reg(0, 0x02000000)
+    cpu.set_raw_reg(1, 0x02001000)
+    cpu.set_raw_reg(2, 0x02000200)
+    cpu.set_raw_reg(3, 0xCAFEBABE)
+    do_un_bit_pack(mut cpu, mut bus)
+    assert bus.read32(0x02001000) == 0x00000100
+    assert bus.read32(0x02001004) == 0x01000101
+    assert bus.read8(0x02001000) == 0
+    assert bus.read8(0x02001001) == 1
+    assert bus.read8(0x02001002) == 0
+    assert bus.read8(0x02001003) == 0
+    assert bus.read8(0x02001004) == 1
+    assert bus.read8(0x02001005) == 1
+    assert bus.read8(0x02001006) == 0
+    assert bus.read8(0x02001007) == 1
+    assert bus.read32(0x02001008) == 0
+    assert cpu.raw_reg(0) == 0x02000001
+    assert cpu.raw_reg(1) == 0x02001008
+    assert cpu.raw_reg(2) == 0x02000200
+    assert cpu.raw_reg(3) == 0xCAFEBABE
+}
+
+test "bios decompress: BitUnPack 4 to 16 with bias high bit" {
+    let cpu = Cpu.new()
+    let bus = bios_dc_bus()
+    bus.write8(0x02000000, 0x3A)          // nibbles 0xA then 0x3
+    bus.write16(0x02000200, 1)
+    bus.write8(0x02000202, 4)
+    bus.write8(0x02000203, 16)
+    bus.write32(0x02000204, 0x80000100)   // high bit set, bias 0x100
+    cpu.set_raw_reg(0, 0x02000000)
+    cpu.set_raw_reg(1, 0x02001000)
+    cpu.set_raw_reg(2, 0x02000200)
+    do_un_bit_pack(mut cpu, mut bus)
+    assert bus.read32(0x02001000) == 0x0103010A
+    assert bus.read8(0x02001000) == 0x0A
+    assert bus.read8(0x02001001) == 0x01
+    assert bus.read8(0x02001002) == 0x03
+    assert bus.read8(0x02001003) == 0x01
+    assert bus.read32(0x02001004) == 0
+    assert cpu.raw_reg(0) == 0x02000001
+    assert cpu.raw_reg(1) == 0x02001004
+}
+
+test "bios decompress: BitUnPack bias applies to nonzero and high bit to zero" {
+    let cpu = Cpu.new()
+    let bus = bios_dc_bus()
+    bus.write8(0x02000000, 0x1B)          // 2-bit groups: 3, 2, 1, 0
+    bus.write16(0x02000200, 1)
+    bus.write8(0x02000202, 2)
+    bus.write8(0x02000203, 8)
+    bus.write32(0x02000204, 0x00000010)   // high bit clear
+    cpu.set_raw_reg(0, 0x02000000)
+    cpu.set_raw_reg(1, 0x02001000)
+    cpu.set_raw_reg(2, 0x02000200)
+    do_un_bit_pack(mut cpu, mut bus)
+    // 3+16, 2+16, 1+16, 0 (no bias because high bit clear)
+    assert bus.read32(0x02001000) == 0x00111213
+    assert cpu.raw_reg(0) == 0x02000001
+    assert cpu.raw_reg(1) == 0x02001004
+
+    bus.write32(0x02000204, 0x80000010)   // high bit set
+    cpu.set_raw_reg(0, 0x02000000)
+    cpu.set_raw_reg(1, 0x02001010)
+    cpu.set_raw_reg(2, 0x02000200)
+    do_un_bit_pack(mut cpu, mut bus)
+    // zero is also biased when the high bit is set
+    assert bus.read32(0x02001010) == 0x10111213
+    assert cpu.raw_reg(0) == 0x02000001
+    assert cpu.raw_reg(1) == 0x02001014
+}
+
+test "bios decompress: BitUnPack invalid widths leave registers and memory untouched" {
+    let cpu = Cpu.new()
+    let bus = bios_dc_bus()
+    bus.write8(0x02000000, 0xFF)
+    bus.write16(0x02000200, 1)
+    bus.write8(0x02000202, 3)             // invalid source width
+    bus.write8(0x02000203, 8)
+    bus.write32(0x02000204, 0)
+    bus.write32(0x02001000, 0xAAAAAAAA)
+    cpu.set_raw_reg(0, 0x02000000)
+    cpu.set_raw_reg(1, 0x02001000)
+    cpu.set_raw_reg(2, 0x02000200)
+    cpu.set_raw_reg(3, 0x12345678)
+    do_un_bit_pack(mut cpu, mut bus)
+    assert cpu.raw_reg(0) == 0x02000000
+    assert cpu.raw_reg(1) == 0x02001000
+    assert cpu.raw_reg(2) == 0x02000200
+    assert cpu.raw_reg(3) == 0x12345678
+    assert bus.read32(0x02001000) == 0xAAAAAAAA
+
+    bus.write8(0x02000202, 4)
+    bus.write8(0x02000203, 3)             // invalid dest width
+    do_un_bit_pack(mut cpu, mut bus)
+    assert cpu.raw_reg(0) == 0x02000000
+    assert cpu.raw_reg(1) == 0x02001000
+    assert cpu.raw_reg(2) == 0x02000200
+    assert cpu.raw_reg(3) == 0x12345678
+    assert bus.read32(0x02001000) == 0xAAAAAAAA
+}
+
+test "bios decompress: BitUnPack partial output word is not written" {
+    let cpu = Cpu.new()
+    let bus = bios_dc_bus()
+    bus.write8(0x02000000, 0x12)          // two nibbles = 16 bits
+    bus.write16(0x02000200, 1)
+    bus.write8(0x02000202, 4)
+    bus.write8(0x02000203, 8)
+    bus.write32(0x02000204, 0)
+    bus.write32(0x02001000, 0x55555555)
+    cpu.set_raw_reg(0, 0x02000000)
+    cpu.set_raw_reg(1, 0x02001000)
+    cpu.set_raw_reg(2, 0x02000200)
+    do_un_bit_pack(mut cpu, mut bus)
+    assert bus.read32(0x02001000) == 0x55555555
+    assert cpu.raw_reg(0) == 0x02000001
+    assert cpu.raw_reg(1) == 0x02001000
+}

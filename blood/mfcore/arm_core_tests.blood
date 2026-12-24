@@ -1,0 +1,204 @@
+namespace mf.core
+
+// Tests for arm_core.blood: condition codes, the barrel shifter and the
+// arithmetic flags, against the ARMv4T rules.
+
+test "arm: condition flag counts over all 16 flag combinations" {
+    let flags_true = [8u64, 8, 8, 8, 8, 8, 8, 8, 4, 12, 8, 8, 4, 12, 16, 0]
+    for code in 0..16 {
+        let count: u64 = 0
+        for bits in 0..16 {
+            let f = Flags.of(bits)
+            if cond_holds(cond_of(bits_to_cond(code)), f) { count += 1 }
+        }
+        assert count == flags_true[code]
+    }
+}
+
+// Build the condition from a raw code; cond_of takes the 4-bit field.
+fn bits_to_cond(code: u64) -> u32 {
+    code.to_u32()
+}
+
+test "arm: condition semantics on named cases" {
+    let z = Flags.of(4)
+    assert cond_holds(.EQ, z)
+    assert !cond_holds(.NE, z)
+    let gt = Flags.of(2)
+    assert cond_holds(.GT, gt)
+    assert cond_holds(.GE, gt)
+    assert !cond_holds(.LT, gt)
+    let le = Flags.of(12)
+    assert cond_holds(.LE, le)      // Z set
+    assert cond_holds(.LE, Flags.of(8))   // N != V
+    assert !cond_holds(.GT, le)
+    assert cond_holds(.HI, Flags.of(2))   // C and not Z
+    assert !cond_holds(.HI, z)
+    assert cond_holds(.LS, z)
+    assert cond_holds(.AL, Flags.of(0))
+    assert !cond_holds(.NV, Flags.of(15))
+}
+
+test "arm: cond_of decodes the 4-bit field" {
+    assert cond_of(0x0) is .EQ
+    assert cond_of(0x1) is .NE
+    assert cond_of(0x2) is .CS
+    assert cond_of(0x3) is .CC
+    assert cond_of(0x4) is .MI
+    assert cond_of(0x5) is .PL
+    assert cond_of(0x6) is .VS
+    assert cond_of(0x7) is .VC
+    assert cond_of(0x8) is .HI
+    assert cond_of(0x9) is .LS
+    assert cond_of(0xA) is .GE
+    assert cond_of(0xB) is .LT
+    assert cond_of(0xC) is .GT
+    assert cond_of(0xD) is .LE
+    assert cond_of(0xE) is .AL
+    assert cond_of(0xF) is .NV
+    assert cond_of(0xE1234567) is .VC   // only the low nibble counts
+}
+
+test "arm: CPSR flags pack and unpack" {
+    let f = Flags.of(10)
+    let cpsr = f.to_cpsr()
+    assert cpsr == 0xA0000000
+    let back = Flags.from_cpsr(cpsr)
+    assert back.n()
+    assert !back.z()
+    assert back.c()
+    assert !back.v()
+    assert Flags.from_cpsr(0x00000000).to_cpsr() == 0
+}
+
+test "arm: LSL edges" {
+    let v: u32 = 0x80000001
+    let r0 = do_shift(v, .LSL, 0, ShiftInput.registers(true))
+    assert r0.value() == v
+    assert r0.carry()          // register-form #0 keeps CPSR.C
+    let r1 = do_shift(v, .LSL, 1, ShiftInput.registers(false))
+    assert r1.value() == 0x00000002
+    assert r1.carry()
+    let r31 = do_shift(v, .LSL, 31, ShiftInput.registers(false))
+    assert r31.value() == 0x80000000
+    assert !r31.carry()     // the bit shifted out is rm bit 1
+    let r32 = do_shift(0x80000001, .LSL, 32, ShiftInput.registers(false))
+    assert r32.value() == 0
+    assert r32.carry()
+    let r33 = do_shift(0x80000001, .LSL, 33, ShiftInput.registers(false))
+    assert r33.value() == 0
+    assert !r33.carry()
+}
+
+test "arm: LSR zero forms and edges" {
+    let v: u32 = 0x80000001
+    let reg0 = do_shift(v, .LSR, 0, ShiftInput.registers(false))
+    assert reg0.value() == v        // register-form #0: no shift
+    assert !reg0.carry()
+    let imm0 = do_shift(v, .LSR, 0, ShiftInput.immediate())
+    assert imm0.value() == 0        // imm-form #0 is LSR #32
+    assert imm0.carry()
+    let r1 = do_shift(v, .LSR, 1, ShiftInput.registers(false))
+    assert r1.value() == 0x40000000
+    assert r1.carry()
+    let r31 = do_shift(v, .LSR, 31, ShiftInput.registers(false))
+    assert r31.value() == 1
+    assert !r31.carry()     // the bit shifted out is rm bit 30
+    let r32 = do_shift(v, .LSR, 32, ShiftInput.registers(false))
+    assert r32.value() == 0
+    assert r32.carry()
+    let r33 = do_shift(v, .LSR, 33, ShiftInput.registers(false))
+    assert r33.value() == 0
+    assert !r33.carry()
+}
+
+test "arm: ASR keeps the sign" {
+    let neg: u32 = 0x80000000
+    let imm0 = do_shift(neg, .ASR, 0, ShiftInput.immediate())
+    assert imm0.value() == 0xFFFFFFFF
+    assert imm0.carry()
+    let r1 = do_shift(neg, .ASR, 1, ShiftInput.registers(false))
+    assert r1.value() == 0xC0000000
+    let pos = do_shift(0x40000000, .ASR, 4, ShiftInput.registers(false))
+    assert pos.value() == 0x04000000
+    let r32 = do_shift(neg, .ASR, 32, ShiftInput.registers(false))
+    assert r32.value() == 0xFFFFFFFF
+    assert r32.carry()
+    let r33 = do_shift(0x40000000, .ASR, 33, ShiftInput.registers(false))
+    assert r33.value() == 0
+    assert !r33.carry()
+}
+
+test "arm: ROR and RRX" {
+    let v: u32 = 0x0000000F
+    let r4 = do_shift(v, .ROR, 4, ShiftInput.registers(false))
+    assert r4.value() == 0xF0000000
+    assert r4.carry()
+    let r0 = do_shift(v, .ROR, 0, ShiftInput.registers(true))
+    assert r0.value() == v
+    assert r0.carry()
+    let r32 = do_shift(0x80000001, .ROR, 32, ShiftInput.registers(false))
+    assert r32.value() == 0x80000001
+    assert r32.carry()
+    let rrx0 = do_shift(0x00000002, .RRX, 0, ShiftInput.registers(false))
+    assert rrx0.value() == 0x00000001
+    assert !rrx0.carry()
+    let rrx1 = do_shift(0x00000003, .RRX, 0, ShiftInput.registers(true))
+    assert rrx1.value() == 0x80000001
+    assert rrx1.carry()
+}
+
+test "arm: add_with_carry flags" {
+    let a = add_with_carry(0, 0, false)
+    assert a.value() == 0
+    assert a.flags().z()
+    assert !a.flags().c()
+    let b = add_with_carry(0x7FFFFFFF, 1, false)
+    assert b.value() == 0x80000000
+    assert b.flags().n()
+    assert b.flags().v()
+    assert !b.flags().c()
+    let c = add_with_carry(0xFFFFFFFF, 1, false)
+    assert c.value() == 0
+    assert c.flags().z()
+    assert c.flags().c()
+    assert !c.flags().v()
+    let d = add_with_carry(0x80000000, 0x80000000, false)
+    assert d.value() == 0
+    assert d.flags().c()
+    assert d.flags().v()
+    assert d.flags().z()
+    let e = add_with_carry(5, 7, true)
+    assert e.value() == 13
+    assert !e.flags().c()
+}
+
+test "arm: sub_with_carry uses the no-borrow carry convention" {
+    let a = sub_with_carry(5, 3, true)
+    assert a.value() == 2
+    assert a.flags().c()        // no borrow
+    assert !a.flags().z()
+    let b = sub_with_carry(3, 5, true)
+    assert b.value() == 0xFFFFFFFE
+    assert !b.flags().c()
+    assert b.flags().n()
+    let c = sub_with_carry(0, 1, true)
+    assert c.value() == 0xFFFFFFFF
+    assert !c.flags().c()
+    let d = sub_with_carry(0x80000000, 1, true)
+    assert d.value() == 0x7FFFFFFF
+    assert d.flags().v()
+    assert !d.flags().n()
+    let e = sub_with_carry(3, 5, false)
+    assert e.value() == 0xFFFFFFFD   // a - b - 1
+}
+
+test "arm: sign_extend" {
+    assert sign_extend(0x7F, 8) == 0x0000007F
+    assert sign_extend(0x80, 8) == 0xFFFFFF80
+    assert sign_extend(0xFFFF, 16) == 0xFFFFFFFF
+    assert sign_extend(0x7FFF, 16) == 0x00007FFF
+    assert sign_extend(0x800, 12) == 0xFFFFF800
+    assert sign_extend(0x12345678, 32) == 0x12345678
+    assert sign_extend(0x1, 1) == 0xFFFFFFFF
+}

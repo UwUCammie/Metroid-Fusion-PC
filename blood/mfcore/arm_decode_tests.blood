@@ -1,0 +1,243 @@
+namespace mf.core
+
+// Tests for arm_decode.blood: one hand-assembled word per ARM encoding class,
+// checked against arm-recomp-core's decode tree.
+
+test "arm decode: data processing immediate and shifted register" {
+    // mov r0, #1        e3a00001
+    let mov = decode_arm(0xE3A00001, 0x08000000)
+    assert mov.op() is .Mov
+    assert mov.cond() is .AL
+    assert mov.rd() == 0
+    assert mov.op2() is .Imm
+    assert mov.op2().imm_value() == 1
+    assert mov.op2().imm_carry() is .Unchanged
+    assert !mov.set_flags()
+
+    // movs r0, #1       e3b00001
+    let movs = decode_arm(0xE3B00001, 0x08000000)
+    assert movs.op() is .Mov
+    assert movs.set_flags()
+
+    // add r1, r2, r3    e0821003
+    let add = decode_arm(0xE0821003, 0x08000000)
+    assert add.op() is .Add
+    assert add.rd() == 1
+    assert add.rn() == 2
+    assert !add.op2().is_imm()
+    assert add.op2().shift_rm() == 3
+    assert add.op2().shift_kind() is .LSL
+    assert !add.op2().shift_by_register()
+
+    // add r1, r2, r3, lsl #4   e0821203
+    let lsl = decode_arm(0xE0821203, 0x08000000)
+    assert lsl.op2().shift_kind() is .LSL
+    assert lsl.op2().shift_amount() == 4
+
+    // add r1, r2, r3, lsl r4   e0821403
+    let by_reg = decode_arm(0xE0821413, 0x08000000)
+    assert by_reg.op2().shift_by_register()
+    assert by_reg.op2().shift_amount() == 4
+
+    // mov r0, r1, ror #0  -> RRX: e1a00061
+    let rrx = decode_arm(0xE1A00061, 0x08000000)
+    assert rrx.op2().shift_kind() is .RRX
+
+    // cmp r0, #0        e3500000
+    let cmp = decode_arm(0xE3500000, 0x08000000)
+    assert cmp.op() is .Cmp
+    assert cmp.rn() == 0
+}
+
+test "arm decode: immediate rotation changes the carry state" {
+    // mov r0, #0xff000000  is #0xff ror 8: e3a004ff -> rot 4, imm 0xff
+    let rot = decode_arm(0xE3A004FF, 0x08000000)
+    assert rot.op2().imm_value() == 0xFF000000
+    assert rot.op2().imm_carry() is .Set
+    // mov r0, #0x0f000000 is #0x0f ror 8: e3a0040f
+    let other = decode_arm(0xE3A0040F, 0x08000000)
+    assert other.op2().imm_value() == 0x0F000000
+    assert other.op2().imm_carry() is .Clear
+}
+
+test "arm decode: branch and branch with link" {
+    // b #+8   ea000000 at 0x08000000 -> target 0x08000008
+    let b = decode_arm(0xEA000000, 0x08000000)
+    assert b.op() is .B
+    assert b.is_branch()
+    assert !b.is_call()
+    assert b.target() == 0x08000008
+    // bl #-8  ebfffffe at 0x08000000 -> pc+8-8 = 0x08000000
+    let bl = decode_arm(0xEBFFFFFE, 0x08000000)
+    assert bl.op() is .Bl
+    assert bl.is_call()
+    assert bl.target() == 0x08000000
+    // beq +0x10: 0a000004
+    let beq = decode_arm(0x0A000004, 0x08000000)
+    assert beq.cond() is .EQ
+    assert beq.target() == 0x08000018
+}
+
+test "arm decode: branch and exchange" {
+    // bx lr   e12fff1e
+    let bx = decode_arm(0xE12FFF1E, 0x08000000)
+    assert bx.op() is .Bx
+    assert bx.is_branch()
+    assert bx.is_indirect()
+    assert bx.is_return()
+    assert bx.rm() == 14
+    // bx r0   e12fff10
+    let bx0 = decode_arm(0xE12FFF10, 0x08000000)
+    assert bx0.op() is .Bx
+    assert !bx0.is_return()
+}
+
+test "arm decode: single data transfer" {
+    // ldr r0, [r1, #4]   e5910004
+    let ldr = decode_arm(0xE5910004, 0x08000000)
+    assert ldr.op() is .Ldr
+    assert ldr.rn() == 1
+    assert ldr.rd() == 0
+    assert ldr.mem().pre_indexed()
+    assert ldr.mem().add()
+    assert !ldr.mem().writeback()
+    assert !ldr.mem().byte_access()
+    assert !ldr.mem().by_register()
+    assert ldr.mem().imm_offset() == 4
+
+    // strb r2, [r3, -r4]  e5632004 (I=1, U=0, B=1)
+    let strb = decode_arm(0xE7432004, 0x08000000)
+    assert strb.op() is .Strb
+    assert strb.mem().byte_access()
+    assert !strb.mem().add()
+    assert strb.mem().by_register()
+    assert strb.mem().reg_rm() == 4
+
+    // ldr pc, [sp], #4   e49df004 -> post-indexed, writeback, pc write
+    let pop = decode_arm(0xE49DF004, 0x08000000)
+    assert pop.op() is .Ldr
+    assert pop.rd() == 15
+    assert !pop.mem().pre_indexed()
+    assert pop.mem().writeback()
+    assert pop.is_pc_writing()
+    assert pop.is_branch()
+
+    // Undefined single data transfer: I=1 and bit 4 set (e5910014 style)
+    assert decode_arm(0xE7910014, 0x08000000).is_undefined()
+}
+
+test "arm decode: halfword and signed transfers" {
+    // ldrh r0, [r1, #8]   e1d100b8
+    let ldrh = decode_arm(0xE1D100B8, 0x08000000)
+    assert ldrh.op() is .Ldrh
+    assert ldrh.mem().imm_offset() == 8
+    // strh r0, [r1, r2]   e18100b2
+    let strh = decode_arm(0xE18100B2, 0x08000000)
+    assert strh.op() is .Strh
+    assert strh.mem().by_register()
+    assert strh.mem().reg_rm() == 2
+    // ldrsb r0, [r1]      e1d100d0
+    assert decode_arm(0xE1D100D0, 0x08000000).op() is .Ldrsb
+    // ldrsh r0, [r1]      e1d100f0
+    assert decode_arm(0xE1D100F0, 0x08000000).op() is .Ldrsh
+    // sh=00 load is undefined
+    assert decode_arm(0xE1D10090, 0x08000000).is_undefined()
+}
+
+test "arm decode: block data transfer" {
+    // stmdb sp!, {r0-r3, lr}   e92d400f
+    let stm = decode_arm(0xE92D400F, 0x08000000)
+    assert stm.op() is .Stm
+    assert stm.rn() == 13
+    assert stm.block().pre_indexed()
+    assert !stm.block().add()
+    assert stm.block().writeback()
+    assert !stm.block().load()
+    assert stm.block().list() == 0x400F
+    // ldmia sp!, {r0, pc}      e8bd8001 -> return
+    let ldm = decode_arm(0xE8BD8001, 0x08000000)
+    assert ldm.op() is .Ldm
+    assert ldm.block().load()
+    assert ldm.block().add()
+    assert ldm.is_pc_writing()
+    assert ldm.is_return()
+    assert ldm.block().list() == 0x8001
+    // ldmia r0!, {} (empty list) is a return too
+    let empty = decode_arm(0xE8B00000, 0x08000000)
+    assert empty.is_return()
+}
+
+test "arm decode: multiply, multiply-long and swap" {
+    // mul r0, r1, r2    e0000291
+    let mul = decode_arm(0xE0000291, 0x08000000)
+    assert mul.op() is .Mul
+    assert mul.rd() == 0
+    assert mul.rs() == 2
+    assert mul.rm() == 1
+    // mla r0, r1, r2, r3  e0203291
+    let mla = decode_arm(0xE0203291, 0x08000000)
+    assert mla.op() is .Mla
+    assert mla.rn() == 3
+    // umull r0, r1, r2, r3  e0810392
+    let umull = decode_arm(0xE0810392, 0x08000000)
+    assert umull.op() is .Umull
+    assert umull.rd() == 1   // RdHi
+    assert umull.rn() == 0   // RdLo
+    // smull r0, r1, r2, r3  e0c10392
+    assert decode_arm(0xE0C10392, 0x08000000).op() is .Smull
+    // smlal r0, r1, r2, r3  e0e10392
+    assert decode_arm(0xE0E10392, 0x08000000).op() is .Smlal
+    // swp r0, r1, [r2]      e1020091
+    let swp = decode_arm(0xE1020091, 0x08000000)
+    assert swp.op() is .Swp
+    assert swp.rd() == 0
+    assert swp.rm() == 1
+    assert swp.rn() == 2
+    // swpb r0, r1, [r2]     e1420091
+    assert decode_arm(0xE1420091, 0x08000000).op() is .Swpb
+}
+
+test "arm decode: PSR transfers" {
+    // mrs r0, cpsr   e10f0000
+    let mrs = decode_arm(0xE10F0000, 0x08000000)
+    assert mrs.op() is .Mrs
+    assert !mrs.psr().spsr()
+    assert mrs.rd() == 0
+    // mrs r1, spsr   e14f1000
+    let spsr = decode_arm(0xE14F1000, 0x08000000)
+    assert spsr.op() is .Mrs
+    assert spsr.psr().spsr()
+    // msr cpsr_f, r0  e129f000
+    let msr = decode_arm(0xE129F000, 0x08000000)
+    assert msr.op() is .Msr
+    assert msr.psr().mask() == 9
+    assert msr.op2().shift_rm() == 0
+    // msr cpsr_f, #0xf0000000  e329f40f
+    let msr_imm = decode_arm(0xE329F40F, 0x08000000)
+    assert msr_imm.op() is .Msr
+    assert msr_imm.op2().is_imm()
+}
+
+test "arm decode: software interrupt" {
+    // swi 0x123456   ef123456
+    let swi = decode_arm(0xEF123456, 0x08000000)
+    assert swi.op() is .Swi
+    assert swi.target() == 0x123456
+}
+
+test "arm decode: undefined space" {
+    // Bits 27..24 = 1111 is SWI in this decoder's order.
+    assert decode_arm(0xEF123456, 0x08000000).op() is .Swi
+    // Bits 27..24 = 1110 falls through every shape to undefined.
+    assert decode_arm(0xEE000000, 0x08000000).is_undefined()
+    // 0x70000000 is ordinary data processing (AND), not undefined.
+    assert decode_arm(0x70000000, 0x08000000).op() is .And
+}
+
+test "arm decode: condition is taken from the top nibble" {
+    for code in 0..16 {
+        let word = ((code << 28) | 0x03A00001).to_u32()   // mov r0, #1 with each cond
+        let i = decode_arm(word, 0x08000000)
+        assert cond_code(i.cond()) == code.to_u32()
+    }
+}

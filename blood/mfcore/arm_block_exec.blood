@@ -1,0 +1,172 @@
+namespace mf.core
+
+// Block data transfers: LDM / STM execution (ARM and THUMB forms).
+//
+// Port of arm-recomp-core's profiles/armv4t_gba/interpreter.cpp
+// `case IrOp::LDM: case IrOp::STM:` (lines 703-807): empty-list special
+// case, S-bit user-bank transfers, LDM exception return and the per-access
+// memory-cycle accumulation.
+
+@derive(Copy)
+pub struct BlockExec {
+    wrote_pc: bool,
+    exception_returned: bool,
+    mem_cycles: u64,
+}
+
+pub fn BlockExec.wrote_pc(b: BlockExec) -> bool { b.wrote_pc }
+pub fn BlockExec.exception_returned(b: BlockExec) -> bool { b.exception_returned }
+pub fn BlockExec.mem_cycles(b: BlockExec) -> u64 { b.mem_cycles }
+
+fn blk_add_off(base: u32, off: u64) -> u32 {
+    ((base.to_u64() + off) & 0xFFFFFFFF).to_u32()
+}
+
+fn blk_sub_off(base: u32, off: u64) -> u32 {
+    ((base.to_u64() + 0x100000000 - off) & 0xFFFFFFFF).to_u32()
+}
+
+// The word-aligned address the bus sees for a block-transfer cursor.
+fn blk_word_addr(cursor: u64) -> u32 {
+    ((cursor & 0xFFFFFFFF) & 0xFFFFFFFC).to_u32()
+}
+
+fn blk_popcount(v: u16) -> u64 {
+    let x = v.to_u32()
+    let n: u64 = 0
+    while x != 0 {
+        x = x & (x - 1)
+        n += 1
+    }
+    n
+}
+
+// Index of the lowest set bit of a non-zero mask.
+fn blk_lowest_bit_index(v: u32) -> u64 {
+    let x = v
+    let n: u64 = 0
+    while (x & 1) == 0 {
+        x = x >> 1
+        n += 1
+    }
+    n
+}
+
+// Executes Op.Ldm / Op.Stm (both ARM and THUMB forms; the THUMB decoder
+// uses the same Instr.block fields). Updates cpu registers/memory in place.
+pub fn exec_block(mut cpu: Cpu, mut bus: Bus, i: Instr) -> BlockExec {
+    let blk = i.block()
+    let rn = i.rn().to_u64()
+    let base = cpu.raw_reg(rn)
+    let list = blk.list()
+    let list_u32 = list.to_u32()
+    let n = blk_popcount(list)
+    let wrote_pc = false
+    let exception_returned = false
+    let mem_cycles: u64 = 0
+
+    if n == 0 {
+        let addr: u32 = 0
+        if blk.add() {
+            addr = if blk.pre_indexed() { blk_add_off(base, 4) } else { base }
+        } else {
+            addr = if blk.pre_indexed() {
+                blk_sub_off(base, 0x40)
+            } else {
+                blk_sub_off(base, 0x3C)
+            }
+        }
+        let final_base = if blk.add() {
+            blk_add_off(base, 0x40)
+        } else {
+            blk_sub_off(base, 0x40)
+        }
+        let word_addr = blk_word_addr(addr.to_u64())
+        mem_cycles += access_cycles(word_addr, 4, false)
+        if blk.load() {
+            let v = bus.read32(word_addr)
+            if blk.writeback() {
+                cpu.set_raw_reg(rn, final_base)
+            }
+            if blk.s_bit() && is_priv_non_system(cpu.cpsr().mode()) {
+                exception_return(mut cpu, v & 0xFFFFFFFE)
+                exception_returned = true
+            } else {
+                cpu.set_raw_reg(15, v & 0xFFFFFFFE)
+            }
+            wrote_pc = true
+        } else {
+            let v = cpu.stm_pc_store(i)
+            bus.write32(word_addr, v)
+            if blk.writeback() {
+                cpu.set_raw_reg(rn, final_base)
+            }
+        }
+        return BlockExec { wrote_pc, exception_returned, mem_cycles }
+    }
+
+    let addr: u32 = 0
+    if blk.add() {
+        addr = if blk.pre_indexed() { blk_add_off(base, 4) } else { base }
+    } else {
+        addr = if blk.pre_indexed() {
+            blk_sub_off(base, 4 * n)
+        } else {
+            blk_sub_off(base, 4 * (n - 1))
+        }
+    }
+    let final_base = if blk.add() {
+        blk_add_off(base, 4 * n)
+    } else {
+        blk_sub_off(base, 4 * n)
+    }
+
+    let cursor: u64 = addr.to_u64()
+    let pending = list_u32
+    let first_access = true
+    while pending != 0 {
+        let reg = blk_lowest_bit_index(pending)
+        mem_cycles += access_cycles(blk_word_addr(cursor), 4, !first_access)
+        first_access = false
+        if blk.load() {
+            let v = bus.read32(blk_word_addr(cursor))
+            if reg == 15 {
+                if blk.s_bit() && is_priv_non_system(cpu.cpsr().mode()) {
+                    exception_return(mut cpu, v & 0xFFFFFFFE)
+                    exception_returned = true
+                } else {
+                    cpu.set_raw_reg(15, v & 0xFFFFFFFE)
+                }
+                wrote_pc = true
+            } else if blk.s_bit() && (list_u32 & (1 << 15)) == 0 {
+                write_user_reg(mut cpu, reg, v)
+            } else {
+                cpu.set_raw_reg(reg, v)
+            }
+        } else {
+            let reg_mask_less = (1 << reg.to_u32()) - 1
+            let store_writeback_base =
+                blk.writeback() && reg == rn && (list_u32 & reg_mask_less) != 0
+            let v: u32 = 0
+            if reg == 15 {
+                v = cpu.stm_pc_store(i)
+            } else if store_writeback_base {
+                v = final_base
+            } else if blk.s_bit() {
+                v = read_user_reg(cpu, reg)
+            } else {
+                v = cpu.raw_reg(reg)
+            }
+            bus.write32(blk_word_addr(cursor), v)
+        }
+        pending = pending & (pending - 1)
+        cursor += 4
+    }
+
+    let base_in_list = (list_u32 & (1 << rn.to_u32())) != 0
+    if blk.writeback() && !(blk.load() && base_in_list) {
+        cpu.set_raw_reg(rn, final_base)
+    }
+
+    BlockExec { wrote_pc, exception_returned, mem_cycles }
+}

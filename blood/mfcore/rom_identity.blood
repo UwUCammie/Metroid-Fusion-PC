@@ -1,0 +1,140 @@
+namespace mf.core
+
+// ROM identity: cartridge title, retail USA fingerprint, Japanese release
+// label, MARS randomizer signature and the USA-romhack co-op check.
+//
+// Port of src/mf_options.cpp (mf_compatibility_rom_label) and
+// src/mf_coop.cpp (verify_mars_rom, verify_usa_hack). Plain Blood + sha1.blood.
+
+pub const RETAIL_USA_SHA1: str = "ca33f4348c2c05dd330d37b97e2c5a69531dfe87"
+pub const JAPAN_SHA1: str = "5d21c668baa84da4a5b745be56809bb277f947a3"
+
+const TITLE_OFFSET: u64 = 0xAC
+const MIN_ROM: u64 = 8 * 1024 * 1024
+const MAX_ROM: u64 = 32 * 1024 * 1024
+const AREA_COUNT: u64 = 7
+
+// MARS randomizer code fingerprints (MARS 0.18.1 USA patch).
+const MARS_SHA1_A: str = "2ecc39f01dff5c9d024aa8f692f55674af7668cf"
+const MARS_SHA1_B: str = "2ac0b99fbb59652f3ec82e86fb2a9f3d0d2aa17b"
+const MARS_MINORS_PTR: u64 = 0x7FF004
+const MARS_MAJORS_PTR: u64 = 0x7FF008
+const MARS_INCREMENTS_PTR: u64 = 0x7FF00C
+const MARS_MINOR_COUNT: u64 = 103
+const MARS_MINOR_STRIDE: u64 = 16
+const MARS_MAJOR_COUNT: u64 = 24
+const MARS_MAJOR_STRIDE: u64 = 4
+
+// USA romhack co-op layout.
+const HACK_EVENT_TABLE_LITERAL: u64 = 0x074DA4
+const HACK_EVENT_COUNT: u64 = 110
+const HACK_EVENT_RECORD: u64 = 12
+const HACK_SLOT_TABLE: u64 = 0x58225C
+const HACK_TITLE: u64 = 0x582200
+
+// The four-character game code at 0xAC ("AMTE" USA, "AMTJ" Japan), empty when
+// the ROM is too short.
+pub fn title(rom: [u8]) -> str {
+    if rom.len() < TITLE_OFFSET + 4 { return "" }
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..4 {
+        bytes.push_byte(rom[TITLE_OFFSET + i])
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+pub fn is_retail_usa(rom: [u8]) -> bool {
+    if rom.len() < MIN_ROM { return false }
+    sha1_hex(rom) == RETAIL_USA_SHA1
+}
+
+// The launcher label for a non-retail image, from mf_compatibility_rom_label:
+// "US romhack", "Japanese ROM", "Japanese romhack", or none.
+pub fn compatibility_label(rom: [u8]) -> Option<str> {
+    if rom.len() < 0xC0 { return .None }
+    let code = title(rom)
+    if code == "AMTE" { return .Some("US romhack") }
+    if code == "AMTJ" {
+        if sha1_hex(rom) == JAPAN_SHA1 {
+            return .Some("Japanese ROM")
+        }
+        return .Some("Japanese romhack")
+    }
+    .None
+}
+
+// Non-zero when the image matches the MARS randomizer's fixed code and its
+// item tables are well-formed.
+pub fn verify_mars_rom(rom: [u8]) -> bool {
+    if rom.len() < MIN_ROM { return false }
+    if title(rom) != "AMTE" { return false }
+    if sha1_hex(rom[0x803E4..(0x803E4 + 16)]) != MARS_SHA1_A { return false }
+    if sha1_hex(rom[0x6C498..(0x6C498 + 16)]) != MARS_SHA1_B { return false }
+    let minors = mars_table(rom, MARS_MINORS_PTR, MARS_MINOR_COUNT * MARS_MINOR_STRIDE) ?? return false
+    let majors = mars_table(rom, MARS_MAJORS_PTR, MARS_MAJOR_COUNT * MARS_MAJOR_STRIDE) ?? return false
+    let _increments = mars_table(rom, MARS_INCREMENTS_PTR, 10) ?? return false
+    for i in 0..MARS_MINOR_COUNT {
+        let at = minors + i * MARS_MINOR_STRIDE
+        if rom[at] >= AREA_COUNT { return false }
+        let value = rom[at + 5]
+        if value > 28 && value != 0xFF { return false }
+    }
+    for i in 0..MARS_MAJOR_COUNT {
+        let at = majors + i * MARS_MAJOR_STRIDE
+        if rom[at] > 28 && rom[at] != 0xFF { return false }
+    }
+    true
+}
+
+// A romhack of the USA game that keeps what co-op's retail mode needs: game
+// code, save slot table and header, and an event table the game's own pointer
+// leads to.
+pub fn verify_usa_hack(rom: [u8]) -> bool {
+    if rom.len() < MIN_ROM || rom.len() > MAX_ROM { return false }
+    if title(rom) != "AMTE" { return false }
+    let slots = std.bytes.Bytes.new()
+    slots.push_byte(0x00)
+    slots.push_byte(0x82)
+    slots.push_byte(0x03)
+    slots.push_byte(0x02)
+    slots.push_byte(0x00)
+    slots.push_byte(0xA6)
+    slots.push_byte(0x03)
+    slots.push_byte(0x02)
+    slots.push_byte(0x00)
+    slots.push_byte(0xCA)
+    slots.push_byte(0x03)
+    slots.push_byte(0x02)
+    slots.push_byte(0x00)
+    slots.push_byte(0x94)
+    slots.push_byte(0x03)
+    slots.push_byte(0x02)
+    if !bytes_eq(rom, HACK_SLOT_TABLE, slots.view_of()) { return false }
+    let header = std.bytes.of_str("MetroidEpisode4A")
+    if !bytes_eq(rom, HACK_TITLE, header.view_of()) { return false }
+    if HACK_EVENT_TABLE_LITERAL + 4 > rom.len() { return false }
+    let table = rom_read_u32(rom, HACK_EVENT_TABLE_LITERAL)
+    if table < 0x08000000 { return false }
+    let offset = table - 0x08000000
+    offset + HACK_EVENT_COUNT * HACK_EVENT_RECORD <= rom.len()
+}
+
+// Address of a MARS table: a literal pointer at `pointer` into cartridge ROM.
+fn mars_table(rom: [u8], pointer: u64, length: u64) -> Option<u64> {
+    if pointer + 4 > rom.len() { return .None }
+    let addr = rom_read_u32(rom, pointer)
+    if addr < 0x08000000 { return .None }
+    let offset = addr - 0x08000000
+    if offset > rom.len() || length > rom.len() - offset { return .None }
+    .Some(offset)
+}
+
+fn bytes_eq(rom: [u8], at: u64, expected: [u8]) -> bool {
+    if at + expected.len() > rom.len() { return false }
+    std.slice.eq(rom[at..(at + expected.len())], expected)
+}
+
+fn rom_read_u32(rom: [u8], at: u64) -> u64 {
+    rom[at].to_u64() | (rom[at + 1].to_u64() << 8) |
+        (rom[at + 2].to_u64() << 16) | (rom[at + 3].to_u64() << 24)
+}

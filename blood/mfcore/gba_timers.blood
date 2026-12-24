@@ -1,0 +1,201 @@
+namespace mf.core
+
+// The four GBA timers (TIMER0..3).
+//
+// Port of GbaIo's timer path in gbarecomp/src/gba/gba_io.cpp: prescalers
+// (1/64/256/1024), cascade from the previous timer, enable-time reload,
+// overflow IRQ requests and the next-event deadline. The sound FIFO refill
+// hooks belong to the audio device and are not part of this model.
+
+pub const TIMER_COUNT: u64 = 4
+pub const TIMER_FIRST_OFFSET: u32 = 0x100
+pub const TIMER_LAST_OFFSET: u32 = 0x10E
+
+const ENABLE: u16 = 0x0080
+const IRQ_ON_OVERFLOW: u16 = 0x0040
+const CASCADE: u16 = 0x0004
+
+pub struct Timers {
+    reload: Vec<u16>,
+    counter: Vec<u16>,
+    control: Vec<u16>,
+    accum: Vec<u32>,
+    pending_irq: Vec<bool>,
+}
+
+pub fn Timers.new() -> Timers {
+    Timers {
+        reload: timer_zeros_u16(),
+        counter: timer_zeros_u16(),
+        control: timer_zeros_u16(),
+        accum: timer_zeros_u32(),
+        pending_irq: timer_flags(),
+    }
+}
+
+pub fn Timers.counter(t: Timers, index: u64) -> u16 {
+    t.counter[index]
+}
+
+pub fn Timers.reload(t: Timers, index: u64) -> u16 {
+    t.reload[index]
+}
+
+pub fn Timers.control(t: Timers, index: u64) -> u16 {
+    t.control[index]
+}
+
+pub fn Timers.is_enabled(t: Timers, index: u64) -> bool {
+    (t.control[index] & ENABLE) != 0
+}
+
+// IO reads: the reload register (offset +0) reports the live counter; the
+// control register (offset +2) reports the control value.
+pub fn Timers.read16(t: Timers, offset: u32) -> u16 {
+    if offset < TIMER_FIRST_OFFSET || offset > TIMER_LAST_OFFSET + 2 { return 0 }
+    let rel = offset - TIMER_FIRST_OFFSET
+    let index = (rel / 4).to_u64()
+    if index >= TIMER_COUNT { return 0 }
+    if (rel % 4) == 0 { return t.counter[index] }
+    if (rel % 4) == 2 { return t.control[index] }
+    0
+}
+
+// IO writes. Enabling a timer (0 -> 1 on bit 7) loads the counter with the
+// reload value and clears the prescaler accumulator, as the C++ does.
+pub fn Timers.write16(mut t: Timers, offset: u32, value: u16) {
+    if offset < TIMER_FIRST_OFFSET || offset > TIMER_LAST_OFFSET + 2 { return }
+    let rel = offset - TIMER_FIRST_OFFSET
+    let index = (rel / 4).to_u64()
+    if index >= TIMER_COUNT { return }
+    if (rel % 4) == 0 {
+        t.reload[index] = value
+        return
+    }
+    if (rel % 4) != 2 { return }
+    let old = t.control[index]
+    t.control[index] = value
+    if (old & ENABLE) == 0 && (value & ENABLE) != 0 {
+        t.counter[index] = t.reload[index]
+        t.accum[index] = 0
+    }
+}
+
+// Advances every enabled timer by `cycles` master-clock cycles, in timer
+// order so a cascade sees the same pass's predecessor overflows.
+pub fn Timers.tick(mut t: Timers, cycles: u32) {
+    let overflows = timer_zeros_u32()
+    for index in 0..TIMER_COUNT {
+        let ctrl = t.control[index]
+        if (ctrl & ENABLE) == 0 { continue }
+        let ticks = if index > 0 && (ctrl & CASCADE) != 0 {
+            overflows[index - 1].to_u64()
+        } else {
+            let shift = timer_shift(ctrl & 3)
+            let accumulated = t.accum[index].to_u64() + cycles.to_u64()
+            t.accum[index] = (accumulated & timer_mask(shift)).to_u32()
+            accumulated >> shift
+        }
+        if ticks == 0 { continue }
+        let left = ticks
+        while left != 0 {
+            let until_overflow = 0x10000 - t.counter[index].to_u64()
+            if left < until_overflow {
+                t.counter[index] = (t.counter[index].to_u64() + left).to_u16()
+                break
+            }
+            left -= until_overflow
+            t.counter[index] = t.reload[index]
+            overflows[index] = overflows[index] + 1
+            if (ctrl & IRQ_ON_OVERFLOW) != 0 {
+                t.pending_irq[index] = true
+            }
+        }
+    }
+}
+
+// The IRQ bits raised since the last call (timer t is bit 3 + t); clears them.
+pub fn Timers.take_irq(mut t: Timers) -> u16 {
+    let bits: u16 = 0
+    for index in 0..TIMER_COUNT {
+        if t.pending_irq[index] {
+            bits |= timer_irq_bit(index)
+            t.pending_irq[index] = false
+        }
+    }
+    bits
+}
+
+pub fn Timers.has_irq(t: Timers) -> bool {
+    for index in 0..TIMER_COUNT {
+        if t.pending_irq[index] { return true }
+    }
+    false
+}
+
+// Master cycles until the next independently clocked timer overflows; none
+// when no timer can produce one (all off, or only cascaded timers).
+pub fn Timers.cycles_until_next_event(t: Timers) -> Option<u32> {
+    let best: Option<u32> = .None
+    for index in 0..TIMER_COUNT {
+        let ctrl = t.control[index]
+        if (ctrl & ENABLE) == 0 { continue }
+        if index > 0 && (ctrl & CASCADE) != 0 { continue }
+        let shift = timer_shift(ctrl & 3)
+        let ticks = (0x10000 - t.counter[index].to_u64()).to_u32()
+        let span = (ticks.to_u64() << shift).to_u32()
+        let cycles = if span.to_u64() > t.accum[index].to_u64() { (span.to_u64() - t.accum[index].to_u64()).to_u32() } else { 1 }
+        if cycles.to_u64() > t.accum[index].to_u64() {
+            cycles = (cycles.to_u64() - t.accum[index].to_u64()).to_u32()
+        } else {
+            cycles = 1
+        }
+        if best is .Some(current) {
+            if cycles < current { best = .Some(cycles) }
+        } else {
+            best = .Some(cycles)
+        }
+    }
+    best
+}
+
+// Prescaler shifts: 1, 64, 256, 1024.
+fn timer_shift(select: u16) -> u64 {
+    if select == 0 { return 0 }
+    if select == 1 { return 6 }
+    if select == 2 { return 8 }
+    10
+}
+
+fn timer_mask(shift: u64) -> u64 {
+    if shift == 0 { return 0 }
+    (1 << shift) - 1
+}
+
+fn timer_irq_bit(index: u64) -> u16 {
+    (1 << (3 + index)).to_u16()
+}
+
+fn timer_zeros_u16() -> Vec<u16> {
+    let v = Vec.new<u16>()
+    for _ in 0..TIMER_COUNT {
+        v.push(0)
+    }
+    v
+}
+
+fn timer_zeros_u32() -> Vec<u32> {
+    let v = Vec.new<u32>()
+    for _ in 0..TIMER_COUNT {
+        v.push(0)
+    }
+    v
+}
+
+fn timer_flags() -> Vec<bool> {
+    let v = Vec.new<bool>()
+    for _ in 0..TIMER_COUNT {
+        v.push(false)
+    }
+    v
+}

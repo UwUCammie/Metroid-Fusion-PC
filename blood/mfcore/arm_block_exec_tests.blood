@@ -1,0 +1,402 @@
+namespace mf.core
+
+// Tests for arm_block_exec.blood: LDM / STM execution against the C++
+// interpreter's block-transfer semantics (interpreter.cpp LDM/STM case).
+
+fn blk_test_bus() -> Bus {
+    let bios = std.bytes.Bytes.new()
+    let rom = std.bytes.Bytes.new()
+    Bus.new(bios.view_of(), rom.view_of(), 0)
+}
+
+test "block exec: ARM STM pre-decrement stores and writes back SP" {
+    let cpu = Cpu.new()
+    let bus = blk_test_bus()
+    // stmdb sp!, {r0-r3, lr}
+    let i = decode_arm(0xE92D400F, 0x08000000)
+    assert i.op() is .Stm
+    assert i.block().list() == 0x400F
+    assert i.block().pre_indexed()
+    assert !i.block().add()
+    assert i.block().writeback()
+    assert !i.block().load()
+    cpu.set_raw_reg(0, 0x10000000)
+    cpu.set_raw_reg(1, 0x10000001)
+    cpu.set_raw_reg(2, 0x10000002)
+    cpu.set_raw_reg(3, 0x10000003)
+    cpu.set_raw_reg(13, 0x03007F00)
+    cpu.set_raw_reg(14, 0x08001234)
+    let out = exec_block(mut cpu, mut bus, i)
+    assert !out.wrote_pc()
+    assert !out.exception_returned()
+    assert out.mem_cycles() == 5
+    assert bus.read32(0x03007EEC) == 0x10000000
+    assert bus.read32(0x03007EF0) == 0x10000001
+    assert bus.read32(0x03007EF4) == 0x10000002
+    assert bus.read32(0x03007EF8) == 0x10000003
+    assert bus.read32(0x03007EFC) == 0x08001234
+    assert cpu.raw_reg(13) == 0x03007EEC
+}
+
+test "block exec: ARM LDM post-increment loads PC and marks wrote_pc" {
+    let cpu = Cpu.new()
+    let bus = blk_test_bus()
+    // ldmia sp!, {r0, pc}
+    let i = decode_arm(0xE8BD8001, 0x08000000)
+    assert i.op() is .Ldm
+    assert i.block().load()
+    assert !i.block().pre_indexed()
+    assert i.block().add()
+    assert !i.block().s_bit()
+    cpu.set_raw_reg(13, 0x03007F00)
+    bus.write32(0x03007F00, 0x11111111)
+    bus.write32(0x03007F04, 0x08001235)
+    let out = exec_block(mut cpu, mut bus, i)
+    assert out.wrote_pc()
+    assert !out.exception_returned()
+    assert out.mem_cycles() == 2
+    assert cpu.raw_reg(0) == 0x11111111
+    assert cpu.raw_reg(15) == 0x08001234
+    assert cpu.raw_reg(13) == 0x03007F08
+}
+
+test "block exec: THUMB push and pop round-trip with PC load" {
+    let cpu = Cpu.new()
+    let bus = blk_test_bus()
+    // push {r0-r3, lr} ; pop {r0-r3, pc}
+    let push = decode_thumb(0xB50F, 0x08000002)
+    let pop = decode_thumb(0xBD0F, 0x08000004)
+    assert push.op() is .Stm
+    assert push.is_thumb()
+    assert push.block().list() == 0x400F
+    assert push.block().pre_indexed()
+    assert !push.block().add()
+    assert pop.op() is .Ldm
+    assert pop.is_thumb()
+    assert pop.block().list() == 0x800F
+    assert !pop.block().pre_indexed()
+    assert pop.block().add()
+    cpu.set_raw_reg(0, 0xA0)
+    cpu.set_raw_reg(1, 0xA1)
+    cpu.set_raw_reg(2, 0xA2)
+    cpu.set_raw_reg(3, 0xA3)
+    cpu.set_raw_reg(13, 0x03007F00)
+    cpu.set_raw_reg(14, 0x08001234)
+    let pushed = exec_block(mut cpu, mut bus, push)
+    assert !pushed.wrote_pc()
+    assert !pushed.exception_returned()
+    assert pushed.mem_cycles() == 5
+    assert cpu.raw_reg(13) == 0x03007EEC
+    assert bus.read32(0x03007EEC) == 0xA0
+    assert bus.read32(0x03007EF0) == 0xA1
+    assert bus.read32(0x03007EF4) == 0xA2
+    assert bus.read32(0x03007EF8) == 0xA3
+    assert bus.read32(0x03007EFC) == 0x08001234
+    // Return address carrying the THUMB bit; bit 0 is cleared on load.
+    bus.write32(0x03007EFC, 0x08004567)
+    cpu.set_raw_reg(0, 0)
+    cpu.set_raw_reg(1, 0)
+    cpu.set_raw_reg(2, 0)
+    cpu.set_raw_reg(3, 0)
+    let popped = exec_block(mut cpu, mut bus, pop)
+    assert popped.wrote_pc()
+    assert !popped.exception_returned()
+    assert popped.mem_cycles() == 5
+    assert cpu.raw_reg(0) == 0xA0
+    assert cpu.raw_reg(1) == 0xA1
+    assert cpu.raw_reg(2) == 0xA2
+    assert cpu.raw_reg(3) == 0xA3
+    assert cpu.raw_reg(15) == 0x08004566
+    assert cpu.raw_reg(13) == 0x03007F00
+}
+
+test "block exec: LDM with base in list suppresses writeback" {
+    let cpu = Cpu.new()
+    let bus = blk_test_bus()
+    // ldmia r0!, {r0, r1}
+    let i = decode_arm(0xE8B00003, 0x08000000)
+    cpu.set_raw_reg(0, 0x02000100)
+    bus.write32(0x02000100, 0x12345678)
+    bus.write32(0x02000104, 0x9ABCDEF0)
+    let out = exec_block(mut cpu, mut bus, i)
+    assert !out.wrote_pc()
+    assert !out.exception_returned()
+    assert out.mem_cycles() == 12
+    assert cpu.raw_reg(0) == 0x12345678
+    assert cpu.raw_reg(1) == 0x9ABCDEF0
+}
+
+test "block exec: STM with base in list stores final base when base is not lowest" {
+    let cpu = Cpu.new()
+    let bus = blk_test_bus()
+    // stmia r1!, {r0, r1, r2}
+    let i = decode_arm(0xE8A10007, 0x08000000)
+    cpu.set_raw_reg(0, 0xAAAAAAAA)
+    cpu.set_raw_reg(1, 0x03001000)
+    cpu.set_raw_reg(2, 0xCCCCCCCC)
+    let out = exec_block(mut cpu, mut bus, i)
+    assert !out.wrote_pc()
+    assert out.mem_cycles() == 3
+    assert bus.read32(0x03001000) == 0xAAAAAAAA
+    assert bus.read32(0x03001004) == 0x0300100C
+    assert bus.read32(0x03001008) == 0xCCCCCCCC
+    assert cpu.raw_reg(1) == 0x0300100C
+}
+
+test "block exec: STM with base lowest in list stores old base then writes back" {
+    let cpu = Cpu.new()
+    let bus = blk_test_bus()
+    // stmia r0!, {r0, r1}
+    let i = decode_arm(0xE8A00003, 0x08000000)
+    cpu.set_raw_reg(0, 0x03001000)
+    cpu.set_raw_reg(1, 0x11112222)
+    let out = exec_block(mut cpu, mut bus, i)
+    assert !out.wrote_pc()
+    assert out.mem_cycles() == 2
+    assert bus.read32(0x03001000) == 0x03001000
+    assert bus.read32(0x03001004) == 0x11112222
+    assert cpu.raw_reg(0) == 0x03001008
+}
+
+test "block exec: STM with PC in list stores the pipeline PC value" {
+    let cpu = Cpu.new()
+    let bus = blk_test_bus()
+    // stmia r1!, {r0, pc}
+    let i = decode_arm(0xE8A18001, 0x08000000)
+    assert i.op() is .Stm
+    assert i.block().list() == 0x8001
+    cpu.set_raw_reg(0, 0x12345678)
+    cpu.set_raw_reg(1, 0x03001000)
+    let out = exec_block(mut cpu, mut bus, i)
+    assert !out.wrote_pc()
+    assert out.mem_cycles() == 2
+    assert bus.read32(0x03001000) == 0x12345678
+    assert bus.read32(0x03001004) == 0x0800000C
+    assert cpu.raw_reg(1) == 0x03001008
+}
+
+test "block exec: S-bit STM stores user-bank registers in FIQ mode" {
+    let cpu = Cpu.new()
+    let bus = blk_test_bus()
+    cpu.set_raw_reg(8, 0x11111111)
+    cpu.set_raw_reg(9, 0x22222222)
+    cpu.set_raw_reg(13, 0x03007F00)
+    cpu.switch_mode(MODE_FIQ)
+    assert cpu.cpsr().mode() == MODE_FIQ
+    cpu.set_raw_reg(8, 0xF8000001)
+    cpu.set_raw_reg(9, 0xF9000002)
+    cpu.set_raw_reg(13, 0x03001000)
+    cpu.set_raw_reg(0, 0x03002000)
+    // stmia r0!, {r8, r9, r13}^
+    let i = decode_arm(0xE8E02300, 0x08000000)
+    assert i.op() is .Stm
+    assert i.block().s_bit()
+    let out = exec_block(mut cpu, mut bus, i)
+    assert !out.wrote_pc()
+    assert !out.exception_returned()
+    assert out.mem_cycles() == 3
+    assert bus.read32(0x03002000) == 0x11111111
+    assert bus.read32(0x03002004) == 0x22222222
+    assert bus.read32(0x03002008) == 0x03007F00
+    assert cpu.raw_reg(0) == 0x0300200C
+    assert cpu.raw_reg(8) == 0xF8000001
+    assert cpu.raw_reg(9) == 0xF9000002
+    assert cpu.raw_reg(13) == 0x03001000
+}
+
+test "block exec: S-bit LDM without PC writes user-bank registers in FIQ mode" {
+    let cpu = Cpu.new()
+    let bus = blk_test_bus()
+    cpu.set_raw_reg(8, 0x11111111)
+    cpu.set_raw_reg(9, 0x22222222)
+    cpu.switch_mode(MODE_FIQ)
+    cpu.set_raw_reg(8, 0xF8000001)
+    cpu.set_raw_reg(9, 0xF9000002)
+    cpu.set_raw_reg(1, 0x03000600)
+    bus.write32(0x03000600, 0xABCD0001)
+    bus.write32(0x03000604, 0xABCD0002)
+    // ldmia r1!, {r8, r9}^
+    let i = decode_arm(0xE8F10300, 0x08000000)
+    assert i.block().load()
+    assert i.block().s_bit()
+    let out = exec_block(mut cpu, mut bus, i)
+    assert !out.wrote_pc()
+    assert !out.exception_returned()
+    assert out.mem_cycles() == 2
+    assert cpu.raw_reg(1) == 0x03000608
+    assert cpu.raw_reg(8) == 0xF8000001
+    assert cpu.raw_reg(9) == 0xF9000002
+    assert cpu.r8_12_user(0) == 0xABCD0001
+    assert cpu.r8_12_user(1) == 0xABCD0002
+    cpu.switch_mode(MODE_SYSTEM)
+    assert cpu.raw_reg(8) == 0xABCD0001
+    assert cpu.raw_reg(9) == 0xABCD0002
+}
+
+test "block exec: S-bit LDM with PC performs exception return in IRQ mode" {
+    let cpu = Cpu.new()
+    let bus = blk_test_bus()
+    cpu.set_raw_reg(13, 0x03007F00)
+    cpu.set_raw_reg(14, 0x08000101)
+    cpu.switch_mode(MODE_IRQ)
+    assert cpu.cpsr().mode() == MODE_IRQ
+    cpu.set_raw_reg(1, 0x03000500)
+    cpu.set_banked_spsr(BANK_IRQ, MODE_SYSTEM.to_u32() | 0x40000000 | 0x20)
+    bus.write32(0x03000500, 0x0000000A)
+    bus.write32(0x03000504, 0x08001235)
+    // ldmia r1!, {r0, pc}^
+    let i = decode_arm(0xE8F18001, 0x08000000)
+    assert i.op() is .Ldm
+    assert i.block().s_bit()
+    let out = exec_block(mut cpu, mut bus, i)
+    assert out.wrote_pc()
+    assert out.exception_returned()
+    assert out.mem_cycles() == 2
+    assert cpu.raw_reg(0) == 0x0000000A
+    assert cpu.raw_reg(15) == 0x08001234
+    assert cpu.raw_reg(1) == 0x03000508
+    assert cpu.cpsr().mode() == MODE_SYSTEM
+    assert cpu.cpsr().z()
+    assert cpu.cpsr().t()
+    assert cpu.is_thumb()
+    assert cpu.raw_reg(13) == 0x03007F00
+    assert cpu.raw_reg(14) == 0x08000101
+}
+
+test "block exec: S-bit LDM with PC in System mode loads PC without exception return" {
+    let cpu = Cpu.new()
+    let bus = blk_test_bus()
+    cpu.set_raw_reg(1, 0x03000500)
+    bus.write32(0x03000500, 0x0000000B)
+    bus.write32(0x03000504, 0x08001235)
+    // ldmia r1!, {r0, pc}^
+    let i = decode_arm(0xE8F18001, 0x08000000)
+    assert i.block().s_bit()
+    let out = exec_block(mut cpu, mut bus, i)
+    assert out.wrote_pc()
+    assert !out.exception_returned()
+    assert out.mem_cycles() == 2
+    assert cpu.raw_reg(0) == 0x0000000B
+    assert cpu.raw_reg(15) == 0x08001234
+    assert cpu.raw_reg(1) == 0x03000508
+    assert cpu.cpsr().mode() == MODE_SYSTEM
+}
+
+test "block exec: empty list STM stores the PC value and writes back" {
+    let cpu = Cpu.new()
+    let bus = blk_test_bus()
+    // stmia r1!, {}
+    let i = decode_arm(0xE8A10000, 0x08000000)
+    assert i.op() is .Stm
+    assert i.block().list() == 0
+    cpu.set_raw_reg(1, 0x03001000)
+    let out = exec_block(mut cpu, mut bus, i)
+    assert !out.wrote_pc()
+    assert !out.exception_returned()
+    assert out.mem_cycles() == 1
+    assert bus.read32(0x03001000) == 0x0800000C
+    assert cpu.raw_reg(1) == 0x03001040
+}
+
+test "block exec: empty list LDM loads PC and writes back" {
+    let cpu = Cpu.new()
+    let bus = blk_test_bus()
+    // ldmia r1!, {}
+    let i = decode_arm(0xE8B10000, 0x08000000)
+    assert i.op() is .Ldm
+    assert i.block().list() == 0
+    cpu.set_raw_reg(1, 0x03001000)
+    bus.write32(0x03001000, 0x08005679)
+    let out = exec_block(mut cpu, mut bus, i)
+    assert out.wrote_pc()
+    assert !out.exception_returned()
+    assert out.mem_cycles() == 1
+    assert cpu.raw_reg(15) == 0x08005678
+    assert cpu.raw_reg(1) == 0x03001040
+}
+
+test "block exec: empty list descending addressing uses the fixed 0x40 offsets" {
+    let cpu = Cpu.new()
+    let bus = blk_test_bus()
+    // stmdb r1!, {} : pre-indexed subtract, addr = base - 0x40
+    let stm = decode_arm(0xE9210000, 0x08000000)
+    assert stm.op() is .Stm
+    assert stm.block().list() == 0
+    assert stm.block().pre_indexed()
+    assert !stm.block().add()
+    cpu.set_raw_reg(1, 0x03001100)
+    let stored = exec_block(mut cpu, mut bus, stm)
+    assert !stored.wrote_pc()
+    assert stored.mem_cycles() == 1
+    assert bus.read32(0x030010C0) == 0x0800000C
+    assert cpu.raw_reg(1) == 0x030010C0
+
+    // ldmda r2, {} : not pre-indexed subtract, addr = base - 0x3C
+    let ldm = decode_arm(0xE8120000, 0x08000000)
+    assert ldm.op() is .Ldm
+    assert ldm.block().list() == 0
+    assert !ldm.block().pre_indexed()
+    assert !ldm.block().add()
+    assert !ldm.block().writeback()
+    cpu.set_raw_reg(2, 0x03001100)
+    bus.write32(0x030010C4, 0x08009999)
+    let loaded = exec_block(mut cpu, mut bus, ldm)
+    assert loaded.wrote_pc()
+    assert !loaded.exception_returned()
+    assert loaded.mem_cycles() == 1
+    assert cpu.raw_reg(15) == 0x08009998
+    assert cpu.raw_reg(2) == 0x03001100
+}
+
+test "block exec: mem cycles follow region and sequentiality" {
+    // Reference 32-bit access costs.
+    assert access_cycles(0x03000000, 4, false) == 1
+    assert access_cycles(0x03000000, 4, true) == 1
+    assert access_cycles(0x02000000, 4, false) == 6
+    assert access_cycles(0x02000000, 4, true) == 6
+    assert access_cycles(0x08000000, 4, false) == 8
+    assert access_cycles(0x08000000, 4, true) == 6
+
+    // IWRAM: 4 registers -> 1 + 1 + 1 + 1.
+    let cpu = Cpu.new()
+    let bus = blk_test_bus()
+    cpu.set_raw_reg(1, 0x03002000)
+    // ldmia r1!, {r0-r3}
+    let iw = exec_block(mut cpu, mut bus, decode_arm(0xE8B1000F, 0x08000000))
+    assert iw.mem_cycles() == 4
+
+    // EWRAM: 4 registers -> 6 + 6 + 6 + 6 (S = N = 6 on GbaBus).
+    let cpu_e = Cpu.new()
+    let bus_e = blk_test_bus()
+    cpu_e.set_raw_reg(1, 0x02000000)
+    let ew = exec_block(mut cpu_e, mut bus_e, decode_arm(0xE8B1000F, 0x08000000))
+    assert ew.mem_cycles() == 24
+
+    // ROM: 4 registers -> 8 + 6 + 6 + 6.
+    let cpu_r = Cpu.new()
+    let bus_r = blk_test_bus()
+    cpu_r.set_raw_reg(1, 0x08000000)
+    let rom = exec_block(mut cpu_r, mut bus_r, decode_arm(0xE8B1000F, 0x08000000))
+    assert rom.mem_cycles() == 26
+
+    // Single STM register in EWRAM: non-sequential only -> 6.
+    let cpu_s = Cpu.new()
+    let bus_s = blk_test_bus()
+    cpu_s.set_raw_reg(1, 0x02000000)
+    let one = exec_block(mut cpu_s, mut bus_s, decode_arm(0xE8A10001, 0x08000000))
+    assert one.mem_cycles() == 6
+
+    // Two STM registers in EWRAM: 6 + 6.
+    let cpu_s2 = Cpu.new()
+    let bus_s2 = blk_test_bus()
+    cpu_s2.set_raw_reg(1, 0x02000000)
+    let two = exec_block(mut cpu_s2, mut bus_s2, decode_arm(0xE8A10003, 0x08000000))
+    assert two.mem_cycles() == 12
+
+    // Empty-list STM in EWRAM: one non-sequential access -> 6.
+    let cpu_0 = Cpu.new()
+    let bus_0 = blk_test_bus()
+    cpu_0.set_raw_reg(1, 0x02000000)
+    let zero = exec_block(mut cpu_0, mut bus_0, decode_arm(0xE8A10000, 0x08000000))
+    assert zero.mem_cycles() == 6
+}

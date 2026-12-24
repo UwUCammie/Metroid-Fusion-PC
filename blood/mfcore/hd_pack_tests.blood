@@ -1,0 +1,85 @@
+namespace mf.core
+
+// Parity tests for hd_pack.blood against the manifest handling in
+// src/mf_hd_pack.cpp.
+
+test "hd pack: FNV-1a 64 known values" {
+    let empty = std.bytes.Bytes.new()
+    assert tile_hash(empty.view_of()) == 0xCBF29CE484222325
+    let a = std.bytes.of_str("a")
+    assert tile_hash(a.view_of()) == 0xAF63DC4C8601EC8C
+    let abc = std.bytes.of_str("abc")
+    assert tile_hash(abc.view_of()) == 0xE71FA2190541574B
+}
+
+test "hd pack: hash names are zero-padded lowercase hex" {
+    assert hash_name(0) == "0000000000000000"
+    assert hash_name(0x0123456789ABCDEF) == "0123456789abcdef"
+    assert hash_name(0xFFFFFFFFFFFFFFFF) == "ffffffffffffffff"
+    assert hash_name(0x00000000000000A5) == "00000000000000a5"
+}
+
+test "hd pack: hash parsing round-trips and rejects bad stems" {
+    assert (parse_hash("0123456789abcdef") ?? 0) == 0x0123456789ABCDEF
+    assert (parse_hash("ABCDEF0123456789") ?? 0) == 0xABCDEF0123456789
+    assert parse_hash("0123456789abcde").is_none()
+    assert parse_hash("0123456789abcdef0").is_none()
+    assert parse_hash("0123456789abcdeg").is_none()
+    assert parse_hash("").is_none()
+    let h = 0xDEADBEEFCAFEF00D
+    assert (parse_hash(hash_name(h)) ?? 0) == h
+}
+
+test "hd pack: pack.ini scale is one digit in 2..4" {
+    assert parse_scale("2") == 2
+    assert parse_scale("3") == 3
+    assert parse_scale("4") == 4
+    assert parse_scale(" 2 ") == 2
+    assert parse_scale("1") == 0
+    assert parse_scale("5") == 0
+    assert parse_scale("0") == 0
+    assert parse_scale("") == 0
+    assert parse_scale("22") == 0
+    assert parse_scale("x") == 0
+}
+
+test "hd pack: pack.ini scale line with comments" {
+    assert scale_from_ini("; 4x crisp pack (style=bevel) made by tools/hd_pack_crisp.py\nscale=4\n") == 4
+    assert scale_from_ini("scale = 2\n") == 2
+    assert scale_from_ini("# scale=3\nscale = 1\n") == 0
+    assert scale_from_ini("") == 0
+    assert scale_from_ini("[Pack]\nscale=3\n") == 3
+    assert scale_from_ini("\n\n[Pack]\nq = 1\n") == 0
+}
+
+test "hd pack: directory scan finds distinct tile PNGs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("hd_packs")?
+        std.sys.Fs.create_dir("hd_packs/p")?
+        std.sys.write_text("hd_packs/p/pack.ini", "scale=2\n")?
+        std.sys.write_text("hd_packs/p/0123456789abcdef.png", "")?
+        std.sys.write_text("hd_packs/p/ABCDEF0123456789.PNG", "")?
+        std.sys.write_text("hd_packs/p/0123456789abcdef.PNG", "")?
+        std.sys.write_text("hd_packs/p/0123456789abcde.png", "")?
+        std.sys.write_text("hd_packs/p/0123456789abcdef.txt", "")?
+        std.sys.write_text("hd_packs/p/notes.png", "")?
+        std.sys.Fs.create_dir("hd_packs/p/1111111111111111.png")?
+        let pack = scan_dir("hd_packs/p", 2)?
+        assert pack.scale() == 2
+        assert pack.tiles() == 2
+        let hashes = scan_hashes("hd_packs/p")?
+        assert hashes.len() == 2
+        assert hashes.contains(0x0123456789ABCDEF)
+        assert hashes.contains(0xABCDEF0123456789)
+    }
+}
+
+test "hd pack: an empty pack has scale 0" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("empty")?
+        let pack = scan_dir("empty", 3)?
+        assert pack.scale() == 0
+        assert pack.tiles() == 0
+        assert scan_hashes("empty")?.len() == 0
+    }
+}

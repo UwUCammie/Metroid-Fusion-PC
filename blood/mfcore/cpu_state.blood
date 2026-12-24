@@ -1,0 +1,272 @@
+namespace mf.core
+
+// ARM7TDMI register state: CPSR, banked registers and exception entry.
+//
+// Port of arm-recomp-core's cpu_state.h, pipeline_semantics.h and the
+// Interpreter::enter_irq / enter_swi routines. The model is one CPU with a
+// CPSR.T flag: R0-R15 hold the active window and the banked tables keep the
+// other modes' R13/R14 (and R8-R12 for FIQ).
+
+pub const MODE_USER: u8 = 0x10
+pub const MODE_FIQ: u8 = 0x11
+pub const MODE_IRQ: u8 = 0x12
+pub const MODE_SUPERVISOR: u8 = 0x13
+pub const MODE_ABORT: u8 = 0x17
+pub const MODE_UNDEFINED: u8 = 0x1B
+pub const MODE_SYSTEM: u8 = 0x1F
+
+pub const BANK_USER: u64 = 0
+pub const BANK_FIQ: u64 = 1
+pub const BANK_IRQ: u64 = 2
+pub const BANK_SUPERVISOR: u64 = 3
+pub const BANK_ABORT: u64 = 4
+pub const BANK_UNDEFINED: u64 = 5
+pub const BANK_COUNT: u64 = 6
+
+pub const ARM_PC_OFFSET: u32 = 8
+pub const THUMB_PC_OFFSET: u32 = 4
+
+pub const IRQ_VECTOR_ADDR: u32 = 0x00000018
+pub const SWI_VECTOR_ADDR: u32 = 0x00000008
+
+@derive(Copy)
+pub struct Cpsr {
+    bits: u32,
+}
+
+pub fn Cpsr.from_word(word: u32) -> Cpsr {
+    Cpsr { bits: word & 0xF00000FF }
+}
+
+pub fn Cpsr.word(c: Cpsr) -> u32 { c.bits }
+pub fn Cpsr.mode(c: Cpsr) -> u8 { (c.bits & 0x1F).to_u8() }
+pub fn Cpsr.n(c: Cpsr) -> bool { (c.bits & 0x80000000) != 0 }
+pub fn Cpsr.z(c: Cpsr) -> bool { (c.bits & 0x40000000) != 0 }
+pub fn Cpsr.c(c: Cpsr) -> bool { (c.bits & 0x20000000) != 0 }
+pub fn Cpsr.v(c: Cpsr) -> bool { (c.bits & 0x10000000) != 0 }
+pub fn Cpsr.i(c: Cpsr) -> bool { (c.bits & 0x80) != 0 }
+pub fn Cpsr.f(c: Cpsr) -> bool { (c.bits & 0x40) != 0 }
+pub fn Cpsr.t(c: Cpsr) -> bool { (c.bits & 0x20) != 0 }
+
+pub fn Cpsr.with_mode(c: Cpsr, mode: u8) -> Cpsr {
+    Cpsr { bits: (c.bits & 0xFFFFFFE0) | mode.to_u32() }
+}
+
+pub fn Cpsr.with_i(c: Cpsr, value: bool) -> Cpsr {
+    if value { Cpsr { bits: c.bits | 0x80 } } else { Cpsr { bits: c.bits & 0xFFFFFF7F } }
+}
+
+pub fn Cpsr.with_f(c: Cpsr, value: bool) -> Cpsr {
+    if value { Cpsr { bits: c.bits | 0x40 } } else { Cpsr { bits: c.bits & 0xFFFFFFBF } }
+}
+
+pub fn Cpsr.with_t(c: Cpsr, value: bool) -> Cpsr {
+    if value { Cpsr { bits: c.bits | 0x20 } } else { Cpsr { bits: c.bits & 0xFFFFFFDF } }
+}
+
+// Set N and Z from a result value, leaving C, V and everything else alone.
+pub fn Cpsr.with_nz_result(c: Cpsr, result: u32) -> Cpsr {
+    let bits = c.bits & 0x3FFFFFFF
+    let with_n = if (result & 0x80000000) != 0 { bits | 0x80000000 } else { bits }
+    let with_nz = if result == 0 { with_n | 0x40000000 } else { with_n }
+    Cpsr { bits: with_nz }
+}
+
+pub fn Cpsr.with_c(c: Cpsr, carry: bool) -> Cpsr {
+    if carry { Cpsr { bits: c.bits | 0x20000000 } } else { Cpsr { bits: c.bits & 0xDFFFFFFF } }
+}
+
+pub fn Cpsr.with_nzcv(c: Cpsr, flags: Flags) -> Cpsr {
+    Cpsr { bits: (c.bits & 0x0FFFFFFF) | flags.to_cpsr() }
+}
+
+// The bank slot for a mode value (unknown modes use the user bank).
+pub fn cpu_bank_of(mode: u8) -> u64 {
+    if mode == MODE_FIQ { return BANK_FIQ }
+    if mode == MODE_IRQ { return BANK_IRQ }
+    if mode == MODE_SUPERVISOR { return BANK_SUPERVISOR }
+    if mode == MODE_ABORT { return BANK_ABORT }
+    if mode == MODE_UNDEFINED { return BANK_UNDEFINED }
+    BANK_USER
+}
+
+pub struct Cpu {
+    r: Vec<u32>,              // R0..R15 (active window)
+    cpsr: Cpsr,
+    banked_sp: Vec<u32>,
+    banked_lr: Vec<u32>,
+    banked_spsr: Vec<u32>,
+    r8_12_user: Vec<u32>,
+    r8_12_fiq: Vec<u32>,
+    thumb: bool,
+}
+
+// Reset state: System mode, ARM state, all registers zero.
+pub fn Cpu.new() -> Cpu {
+    Cpu {
+        r: cpu_vec_u32(16),
+        cpsr: Cpsr.from_word(MODE_SYSTEM.to_u32()),
+        banked_sp: cpu_vec_u32(BANK_COUNT),
+        banked_lr: cpu_vec_u32(BANK_COUNT),
+        banked_spsr: cpu_vec_u32(BANK_COUNT),
+        r8_12_user: cpu_vec_u32(5),
+        r8_12_fiq: cpu_vec_u32(5),
+        thumb: false,
+    }
+}
+
+pub fn Cpu.cpsr(c: Cpu) -> Cpsr { c.cpsr }
+pub fn Cpu.is_thumb(c: Cpu) -> bool { c.thumb }
+
+pub fn Cpu.raw_reg(c: Cpu, index: u64) -> u32 { c.r[index] }
+
+pub fn Cpu.set_raw_reg(mut c: Cpu, index: u64, value: u32) {
+    if index < 16 { c.r[index] = value }
+}
+
+pub fn Cpu.set_cpsr(mut c: Cpu, value: Cpsr) {
+    c.cpsr = value
+    c.thumb = value.t()
+}
+
+pub fn Cpu.banked_sp(c: Cpu, bank: u64) -> u32 { c.banked_sp[bank] }
+pub fn Cpu.banked_lr(c: Cpu, bank: u64) -> u32 { c.banked_lr[bank] }
+pub fn Cpu.banked_spsr(c: Cpu, bank: u64) -> u32 { c.banked_spsr[bank] }
+
+// A register as an instruction sees it: PC reads as the pipeline value
+// (instr_pc + 8 ARM, + 4 THUMB), every other register as stored.
+pub fn Cpu.reg(c: Cpu, index: u8, instr: Instr) -> u32 {
+    if index != 15 { return c.r[index.to_u64()] }
+    if instr.is_thumb() {
+        instr.pc() + THUMB_PC_OFFSET
+    } else {
+        instr.pc() + ARM_PC_OFFSET
+    }
+}
+
+// Write R13/R14/any register without banking (active window only).
+pub fn Cpu.set_reg(mut c: Cpu, index: u8, value: u32) {
+    if index == 15 { return }
+    c.r[index.to_u64()] = value
+}
+
+// The value STM stores for a PC in the register list: READ value, with the
+// THUMB bit masked off, plus 4.
+pub fn Cpu.stm_pc_store(c: Cpu, instr: Instr) -> u32 {
+    let pc = c.reg(15, instr)
+    if instr.is_thumb() { return (pc & 0xFFFFFFFD) + 4 }
+    pc + 4
+}
+
+// Switch the active mode, swapping the banked R13/R14 and FIQ's R8-R12.
+pub fn Cpu.switch_mode(mut c: Cpu, new_mode: u8) {
+    let old_bank = cpu_bank_of(c.cpsr.mode())
+    let new_bank = cpu_bank_of(new_mode)
+    if old_bank == new_bank && c.cpsr.mode() == new_mode { return }
+    if old_bank == new_bank {
+        c.cpsr = c.cpsr.with_mode(new_mode)
+        return
+    }
+    // Save active window.
+    c.banked_sp[old_bank] = c.r[13]
+    c.banked_lr[old_bank] = c.r[14]
+    if old_bank == BANK_FIQ {
+        for i in 0..5 {
+            c.r8_12_fiq[i] = c.r[8 + i]
+        }
+        for i in 0..5 {
+            c.r[8 + i] = c.r8_12_user[i]
+        }
+    }
+    // Load the new window.
+    c.cpsr = c.cpsr.with_mode(new_mode)
+    c.r[13] = c.banked_sp[new_bank]
+    c.r[14] = c.banked_lr[new_bank]
+    if new_bank == BANK_FIQ {
+        for i in 0..5 {
+            c.r8_12_user[i] = c.r[8 + i]
+        }
+        for i in 0..5 {
+            c.r[8 + i] = c.r8_12_fiq[i]
+        }
+    }
+}
+
+// IRQ entry (ARM ARM A2.6.5): SPSR_irq <- CPSR, mode <- IRQ, T <- 0,
+// I <- 1, LR_irq <- return_address + 4, PC <- 0x18.
+pub fn Cpu.enter_irq(mut c: Cpu, return_address: u32) {
+    let old_word = c.cpsr.word()
+    c.switch_mode(MODE_IRQ)
+    c.banked_spsr[BANK_IRQ] = old_word
+    c.r[14] = return_address + 4
+    c.cpsr = c.cpsr.with_i(true).with_t(false)
+    c.thumb = false
+    c.r[15] = IRQ_VECTOR_ADDR
+}
+
+// SWI entry (ARM ARM A2.6.4): SPSR_svc <- CPSR, mode <- Supervisor, T <- 0,
+// I <- 1, LR_svc <- return_address, PC <- 0x08.
+pub fn Cpu.enter_swi(mut c: Cpu, return_address: u32) {
+    let old_word = c.cpsr.word()
+    c.switch_mode(MODE_SUPERVISOR)
+    c.banked_spsr[BANK_SUPERVISOR] = old_word
+    c.r[14] = return_address
+    c.cpsr = c.cpsr.with_i(true).with_t(false)
+    c.thumb = false
+    c.r[15] = SWI_VECTOR_ADDR
+}
+
+
+pub fn Cpu.set_banked_sp(mut c: Cpu, bank: u64, value: u32) {
+    c.banked_sp[bank] = value
+}
+
+pub fn Cpu.set_banked_lr(mut c: Cpu, bank: u64, value: u32) {
+    c.banked_lr[bank] = value
+}
+
+pub fn Cpu.set_banked_spsr(mut c: Cpu, bank: u64, value: u32) {
+    c.banked_spsr[bank] = value
+}
+
+pub fn Cpu.r8_12_user(c: Cpu, index: u64) -> u32 { c.r8_12_user[index] }
+pub fn Cpu.r8_12_fiq(c: Cpu, index: u64) -> u32 { c.r8_12_fiq[index] }
+
+pub fn Cpu.set_r8_12_user(mut c: Cpu, index: u64, value: u32) {
+    c.r8_12_user[index] = value
+}
+
+pub fn Cpu.set_r8_12_fiq(mut c: Cpu, index: u64, value: u32) {
+    c.r8_12_fiq[index] = value
+}
+
+// Swap R8..R12 between the normal and FIQ banks on a mode change, matching
+// the runtime's bank_out/bank_in (interpreter.cpp swap_r8_12_banks): the
+// outgoing mode's live R8..R12 are saved into r8_12_fiq (leaving FIQ) or
+// r8_12_user (otherwise), then the incoming mode's are loaded.
+pub fn Cpu.swap_r8_12(mut c: Cpu, old_mode: u8, new_mode: u8) {
+    let old_fiq = old_mode == MODE_FIQ
+    let new_fiq = new_mode == MODE_FIQ
+    for i in 0..5 {
+        if old_fiq {
+            c.r8_12_fiq[i] = c.r[8 + i]
+        } else {
+            c.r8_12_user[i] = c.r[8 + i]
+        }
+    }
+    for i in 0..5 {
+        if new_fiq {
+            c.r[8 + i] = c.r8_12_fiq[i]
+        } else {
+            c.r[8 + i] = c.r8_12_user[i]
+        }
+    }
+}
+
+fn cpu_vec_u32(n: u64) -> Vec<u32> {
+    let v = Vec.new<u32>()
+    for _ in 0..n {
+        v.push(0)
+    }
+    v
+}

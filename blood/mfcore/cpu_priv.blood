@@ -1,0 +1,73 @@
+namespace mf.core
+
+// Interpreter helpers shared by the executor slices: privilege tests, the
+// user-bank view of registers, and exception return.
+//
+// Port of the corresponding helpers in arm-recomp-core's
+// profiles/armv4t_gba/interpreter.cpp (is_priv_non_system, read_user_reg,
+// write_user_reg, exception_return).
+
+pub fn is_priv_non_system(mode: u8) -> bool {
+    mode != MODE_USER && mode != MODE_SYSTEM
+}
+
+// A register as seen through the User/System bank. In FIQ mode R8..R12 name
+// the user bank; in privileged modes R13/R14 name the user bank's SP/LR.
+pub fn read_user_reg(cpu: Cpu, reg: u64) -> u32 {
+    if reg < 8 || reg == 15 { return cpu.raw_reg(reg) }
+    if reg < 13 {
+        if cpu.cpsr().mode() == MODE_FIQ {
+            return cpu.r8_12_user(reg - 8)
+        }
+        return cpu.raw_reg(reg)
+    }
+    let mode = cpu.cpsr().mode()
+    if mode == MODE_USER || mode == MODE_SYSTEM { return cpu.raw_reg(reg) }
+    if reg == 13 { return cpu.banked_sp(BANK_USER) }
+    cpu.banked_lr(BANK_USER)
+}
+
+pub fn write_user_reg(mut cpu: Cpu, reg: u64, value: u32) {
+    if reg < 8 || reg == 15 {
+        cpu.set_raw_reg(reg, value)
+        return
+    }
+    if reg < 13 {
+        if cpu.cpsr().mode() == MODE_FIQ {
+            cpu.set_r8_12_user(reg - 8, value)
+        } else {
+            cpu.set_raw_reg(reg, value)
+        }
+        return
+    }
+    let mode = cpu.cpsr().mode()
+    if mode == MODE_USER || mode == MODE_SYSTEM {
+        cpu.set_raw_reg(reg, value)
+    } else if reg == 13 {
+        cpu.set_banked_sp(BANK_USER, value)
+    } else {
+        cpu.set_banked_lr(BANK_USER, value)
+    }
+}
+
+// Exception return (ARM ARM A2.6.5): restore CPSR from the current mode's
+// SPSR, swapping the banked R13/R14 and the FIQ R8..R12, then set PC.
+// In User/System (no SPSR) only PC is written.
+pub fn exception_return(mut cpu: Cpu, new_pc: u32) {
+    let old_mode = cpu.cpsr().mode()
+    if !is_priv_non_system(old_mode) {
+        cpu.set_raw_reg(15, new_pc)
+        return
+    }
+    let old_bank = cpu_bank_of(old_mode)
+    let spsr = cpu.banked_spsr(old_bank)
+    cpu.set_banked_sp(old_bank, cpu.raw_reg(13))
+    cpu.set_banked_lr(old_bank, cpu.raw_reg(14))
+    let new_mode = (spsr & 0x1F).to_u8()
+    cpu.set_cpsr(Cpsr.from_word(spsr))
+    let new_bank = cpu_bank_of(new_mode)
+    cpu.set_raw_reg(13, cpu.banked_sp(new_bank))
+    cpu.set_raw_reg(14, cpu.banked_lr(new_bank))
+    cpu.swap_r8_12(old_mode, new_mode)
+    cpu.set_raw_reg(15, new_pc)
+}

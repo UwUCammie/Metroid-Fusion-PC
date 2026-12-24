@@ -1,0 +1,75 @@
+namespace mf.core
+
+// Parity tests for save_marker.blood against src/mf_difficulty.cpp.
+
+test "save marker: every difficulty and kill count round-trips" {
+    for difficulty in 0..3 {
+        for kills in 0..16 {
+            let byte = marker_byte(difficulty, kills)
+            assert marker_valid(byte)
+            assert marker_difficulty(byte) == .Some(difficulty)
+            assert marker_kills(byte) == kills
+        }
+    }
+    assert marker_byte(1, 0) == 0xA1
+    assert marker_byte(2, 0) == 0xA2
+    assert marker_byte(2, 15) == 0xDE
+    assert marker_byte(1, 99) == 0xDD
+    assert marker_valid(0xA4)
+    assert marker_difficulty(0xA4) == .Some(0)
+    assert marker_kills(0xA4) == 1
+    assert !marker_valid(0xA7)
+}
+
+test "save marker: invalid markers are rejected" {
+    assert marker_valid(0xA0)
+    assert marker_valid(0xDE)
+    assert !marker_valid(0x9F)
+    assert !marker_valid(0xDF)
+    assert !marker_valid(0xA3)
+    assert !marker_valid(0)
+    assert !marker_valid(0xFF)
+    assert marker_difficulty(0xDF).is_none()
+    assert marker_kills(0xDF) == 0
+    assert marker_difficulty(0xA3).is_none()
+}
+
+test "save marker: slot header and difficulty" {
+    let slot = Vec.new<u8>()
+    let magic = std.bytes.of_str(SLOT_MAGIC)
+    for i in 0..magic.len() {
+        slot.push(magic[i])
+    }
+    for _ in 16..0x1200 {
+        slot.push(0)
+    }
+    slot[MARKER_OFFSET] = 0xA2
+    assert slot_magic_ok(slot.view_of())
+    assert slot_difficulty(slot.view_of()) == .Some(2)
+    assert slot_sax_kills(slot.view_of()) == 0
+    slot[MARKER_OFFSET] = 0x44
+    assert slot_magic_ok(slot.view_of())
+    assert slot_difficulty(slot.view_of()).is_none()
+    slot[0] = 0
+    assert !slot_magic_ok(slot.view_of())
+    assert slot_difficulty(slot.view_of()).is_none()
+    assert slot_sax_kills(slot.view_of()) == 0
+    assert !slot_magic_ok(slot.view_of()[0..8])
+}
+
+test "save marker: finds primary and backup slot copies" {
+    let save = Vec.new<u8>()
+    for _ in 0..0x2400 {
+        save.push(0xFF)
+    }
+    let magic = std.bytes.of_str(SLOT_MAGIC)
+    for i in 0..magic.len() {
+        save[0x200 + i] = magic[i]
+        save[0x1400 + i] = magic[i]
+    }
+    let starts = find_slot_starts(save.view_of())
+    assert starts.len() == 2
+    assert starts[0] == 0x200
+    assert starts[1] == 0x1400
+    assert find_slot_starts(save.view_of()[0..8]).len() == 0
+}

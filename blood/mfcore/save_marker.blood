@@ -1,0 +1,77 @@
+namespace mf.core
+
+// Save-slot metadata: the per-file difficulty / SA-X kill marker.
+//
+// Port of marker_valid / read_marker / read_kills / write_marker in
+// src/mf_difficulty.cpp and the slot header check next to them. The marker is
+// one byte at slot offset 0xD7: 0xA0 + difficulty (0..2) + 4 * SA-X kills.
+
+pub const SLOT_MAGIC: str = "MetroidEpisode4A"
+pub const MARKER_OFFSET: u64 = 0xD7
+pub const MARKER_BASE: u64 = 0xA0
+pub const MAX_DIFFICULTY: u64 = 2
+pub const MAX_SAX_KILLS: u64 = 15
+
+// A well-formed marker: base + difficulty in 0..2 + four per SA-X kill.
+pub fn marker_valid(value: u8) -> bool {
+    let n = value.to_u64()
+    n >= MARKER_BASE &&
+        n <= MARKER_BASE + MAX_SAX_KILLS * 4 + MAX_DIFFICULTY &&
+        (n - MARKER_BASE) % 4 <= MAX_DIFFICULTY
+}
+
+pub fn marker_difficulty(value: u8) -> Option<u64> {
+    if !marker_valid(value) { return .None }
+    .Some((value.to_u64() - MARKER_BASE) % 4)
+}
+
+pub fn marker_kills(value: u8) -> u64 {
+    if !marker_valid(value) { return 0 }
+    (value.to_u64() - MARKER_BASE) / 4
+}
+
+// The byte write_marker stores; kills are clamped, as in the C++ writer.
+pub fn marker_byte(difficulty: u64, kills: u64) -> u8 {
+    let k = if kills > MAX_SAX_KILLS { MAX_SAX_KILLS } else { kills }
+    (MARKER_BASE + difficulty + k * 4).to_u8()
+}
+
+// A slot starts with the 16-byte text the game writes.
+pub fn slot_magic_ok(slot: [u8]) -> bool {
+    if slot.len() < 16 { return false }
+    let magic = std.bytes.of_str(SLOT_MAGIC)
+    std.slice.eq(slot[0..16], magic.view_of())
+}
+
+// The difficulty stored in a slot, when the slot has a file and a valid
+// marker; none for an empty slot or one from before the marker existed.
+pub fn slot_difficulty(slot: [u8]) -> Option<u64> {
+    if !slot_magic_ok(slot) { return .None }
+    if slot.len() <= MARKER_OFFSET { return .None }
+    marker_difficulty(slot[MARKER_OFFSET])
+}
+
+// The roaming SA-X kills stored in a slot (0 when absent or invalid).
+pub fn slot_sax_kills(slot: [u8]) -> u64 {
+    if !slot_magic_ok(slot) { return 0 }
+    if slot.len() <= MARKER_OFFSET { return 0 }
+    marker_kills(slot[MARKER_OFFSET])
+}
+
+// Offsets of every slot header in a save image (the game keeps primary and
+// backup copies, so a file can appear more than once).
+pub fn find_slot_starts(save: [u8]) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if save.len() < 16 { return out }
+    let magic = std.bytes.of_str(SLOT_MAGIC)
+    let magic_bytes = magic.view_of()
+    let last = save.len() - 16
+    let i: u64 = 0
+    while i <= last {
+        if std.slice.eq(save[i..(i + 16)], magic_bytes) {
+            out.push(i)
+        }
+        i += 1
+    }
+    out
+}

@@ -1,0 +1,390 @@
+namespace mf.core
+
+// GBA BIOS memory-copy and decompression SWIs.
+//
+// Port of gbarecomp/src/runtime/bios_hle.cpp: do_cpu_set, do_cpu_fast_set,
+// do_unLz77, do_unHuffman, do_unRl, do_unFilter and do_unBitPack. Each
+// function works on the CPU register file and the bus exactly as the C++
+// HLE hook does, including the odd-destination halfword packing, the RL
+// zero padding, the Huffman tree walk and the BitUnPack bias rules.
+
+// ── CpuSet / CpuFastSet (0x0B / 0x0C) ──────────────────────────────────────
+
+// CpuSet: R0=src, R1=dst, R2=ctrl (bits 0..20 count, bit 24 fixed source,
+// bit 26 32-bit). No register results.
+pub fn do_cpu_set(mut cpu: Cpu, mut bus: Bus) {
+    let src0 = cpu.raw_reg(0).to_u64()
+    let dst0 = cpu.raw_reg(1).to_u64()
+    let ctrl = cpu.raw_reg(2).to_u64()
+    let count = ctrl & 0x1FFFFF
+    let fixed = ((ctrl >> 24) & 1) != 0
+    let w32 = ((ctrl >> 26) & 1) != 0
+    let src = src0
+    let dst = dst0
+    let i: u64 = 0
+    if w32 {
+        while i < count {
+            let s = (src & 0xFFFFFFFF).to_u32()
+            let d = (dst & 0xFFFFFFFF).to_u32()
+            let value = bus.read32(s)
+            bus.write32(d, value)
+            dst = (dst + 4) & 0xFFFFFFFF
+            if !fixed { src = (src + 4) & 0xFFFFFFFF }
+            i += 1
+        }
+    } else {
+        while i < count {
+            let s = (src & 0xFFFFFFFF).to_u32()
+            let d = (dst & 0xFFFFFFFF).to_u32()
+            let value = bus.read16(s)
+            bus.write16(d, value)
+            dst = (dst + 2) & 0xFFFFFFFF
+            if !fixed { src = (src + 2) & 0xFFFFFFFF }
+            i += 1
+        }
+    }
+}
+
+// CpuFastSet: same registers, always 32-bit.
+pub fn do_cpu_fast_set(mut cpu: Cpu, mut bus: Bus) {
+    let src0 = cpu.raw_reg(0).to_u64()
+    let dst0 = cpu.raw_reg(1).to_u64()
+    let ctrl = cpu.raw_reg(2).to_u64()
+    let count = ctrl & 0x1FFFFF
+    let fixed = ((ctrl >> 24) & 1) != 0
+    let src = src0
+    let dst = dst0
+    let i: u64 = 0
+    while i < count {
+        let s = (src & 0xFFFFFFFF).to_u32()
+        let d = (dst & 0xFFFFFFFF).to_u32()
+        let value = bus.read32(s)
+        bus.write32(d, value)
+        dst = (dst + 4) & 0xFFFFFFFF
+        if !fixed { src = (src + 4) & 0xFFFFFFFF }
+        i += 1
+    }
+}
+
+// ── LZ77UnCompWram / LZ77UnCompVram (0x11 / 0x12) ──────────────────────────
+
+// LZ77: width 1 (byte) or 2 (halfword/VRAM). Returns the cycle count; writes
+// R0=source end, R1=dest end, R3=0.
+pub fn do_un_lz77(mut cpu: Cpu, mut bus: Bus, width: u64) -> u64 {
+    let source0 = cpu.raw_reg(0).to_u64()
+    let dest0 = cpu.raw_reg(1).to_u64()
+    let cycles: u64 = 20
+    let header = bus.read32(source0.to_u32()).to_u64()
+    let remaining: u64 = (header & 0xFFFFFF00) >> 8
+    let source = (source0 + 4) & 0xFFFFFFFF
+    let dest = dest0
+    let blockheader: u64 = 0
+    let blocks_remaining: u64 = 0
+    let halfword: u64 = 0
+    let rem = remaining
+    while rem > 0 {
+        cycles += 14
+        if blocks_remaining != 0 {
+            cycles += 18
+            if (blockheader & 0x80) != 0 {
+                let hi = bus.read8(source.to_u32()).to_u64()
+                let lo = bus.read8(((source + 1) & 0xFFFFFFFF).to_u32()).to_u64()
+                let block = (hi << 8) | lo
+                source = (source + 2) & 0xFFFFFFFF
+                let disp = (dest + 0x100000000 - (block & 0x0FFF) - 1) & 0xFFFFFFFF
+                let bytes = (block >> 12) + 3
+                let n = bytes
+                while n > 0 {
+                    n -= 1
+                    cycles += 10
+                    if rem != 0 { rem -= 1 }
+                    if width == 2 {
+                        let aligned = (disp & 0xFFFFFFFE).to_u32()
+                        let raw16 = bus.read16(aligned).to_u64()
+                        let sel = (raw16 >> ((disp & 1) * 8)) & 0xFF
+                        if (dest & 1) != 0 {
+                            halfword = (halfword & 0xFF) | (sel << 8)
+                            let out_addr = ((dest ^ 1) & 0xFFFFFFFF).to_u32()
+                            bus.write16(out_addr, (halfword & 0xFFFF).to_u16())
+                        } else {
+                            halfword = sel
+                        }
+                        cycles += 4
+                    } else {
+                        let b = bus.read8(disp.to_u32())
+                        bus.write8(dest.to_u32(), b)
+                    }
+                    disp = (disp + 1) & 0xFFFFFFFF
+                    dest = (dest + 1) & 0xFFFFFFFF
+                }
+            } else {
+                let byte = bus.read8(source.to_u32()).to_u64()
+                source = (source + 1) & 0xFFFFFFFF
+                if width == 2 {
+                    if (dest & 1) != 0 {
+                        halfword = (halfword & 0xFF) | (byte << 8)
+                        let out_addr = ((dest ^ 1) & 0xFFFFFFFF).to_u32()
+                        bus.write16(out_addr, (halfword & 0xFFFF).to_u16())
+                    } else {
+                        halfword = byte
+                    }
+                } else {
+                    bus.write8(dest.to_u32(), (byte & 0xFF).to_u8())
+                }
+                dest = (dest + 1) & 0xFFFFFFFF
+                rem -= 1
+            }
+            blockheader = (blockheader << 1) & 0xFFFFFFFF
+            blocks_remaining -= 1
+        } else {
+            blockheader = bus.read8(source.to_u32()).to_u64()
+            source = (source + 1) & 0xFFFFFFFF
+            blocks_remaining = 8
+        }
+    }
+    cpu.set_raw_reg(0, (source & 0xFFFFFFFF).to_u32())
+    cpu.set_raw_reg(1, (dest & 0xFFFFFFFF).to_u32())
+    cpu.set_raw_reg(3, 0)
+    cycles
+}
+
+// ── HuffmanUnComp (0x13) ───────────────────────────────────────────────────
+
+// Huffman: no return value; writes R0=source end, R1=dest end.
+pub fn do_un_huffman(mut cpu: Cpu, mut bus: Bus) {
+    let source0 = cpu.raw_reg(0).to_u64() & 0xFFFFFFFC
+    let dest0 = cpu.raw_reg(1).to_u64()
+    let header = bus.read32(source0.to_u32()).to_u64()
+    let rem: i64 = ((header >> 8) & 0xFFFFFF).to_i64()
+    let bits_field = header & 0xF
+    let bits: u64 = if bits_field == 0 { 8 } else { bits_field }
+    if (32 % bits) != 0 || bits == 1 { return }
+    let tree_size_byte = bus.read8(((source0 + 4) & 0xFFFFFFFF).to_u32()).to_u64()
+    let treesize = (tree_size_byte << 1) + 1
+    let block: u64 = 0
+    let tree_base = (source0 + 5) & 0xFFFFFFFF
+    let source = (source0 + 5 + treesize) & 0xFFFFFFFF
+    let dest = dest0
+    let n_pointer = tree_base
+    let node = bus.read8(n_pointer.to_u32()).to_u64()
+    let bits_seen: u64 = 0
+    while rem > 0 {
+        let bs = bus.read32(source.to_u32()).to_u64()
+        source = (source + 4) & 0xFFFFFFFF
+        let bits_remaining: u64 = 32
+        while bits_remaining > 0 && rem > 0 {
+            let next = ((n_pointer & 0xFFFFFFFE) + ((node & 0x3F) << 1) + 2) & 0xFFFFFFFF
+            let have_leaf = false
+            let read_bits: u64 = 0
+            if (bs & 0x80000000) != 0 {
+                if (node & 0x40) != 0 {
+                    read_bits = bus.read8(((next + 1) & 0xFFFFFFFF).to_u32()).to_u64()
+                    have_leaf = true
+                } else {
+                    n_pointer = (next + 1) & 0xFFFFFFFF
+                    node = bus.read8(n_pointer.to_u32()).to_u64()
+                }
+            } else {
+                if (node & 0x80) != 0 {
+                    read_bits = bus.read8(next.to_u32()).to_u64()
+                    have_leaf = true
+                } else {
+                    n_pointer = next
+                    node = bus.read8(n_pointer.to_u32()).to_u64()
+                }
+            }
+            if have_leaf {
+                let mask = (1u64 << bits) - 1
+                block = (block | ((read_bits & mask) << bits_seen)) & 0xFFFFFFFF
+                bits_seen += bits
+                n_pointer = tree_base
+                node = bus.read8(n_pointer.to_u32()).to_u64()
+                if bits_seen == 32 {
+                    bits_seen = 0
+                    bus.write32(dest.to_u32(), (block & 0xFFFFFFFF).to_u32())
+                    dest = (dest + 4) & 0xFFFFFFFF
+                    rem -= 4
+                    block = 0
+                }
+            }
+            bits_remaining -= 1
+            bs = (bs << 1) & 0xFFFFFFFF
+        }
+    }
+    cpu.set_raw_reg(0, (source & 0xFFFFFFFF).to_u32())
+    cpu.set_raw_reg(1, (dest & 0xFFFFFFFF).to_u32())
+}
+
+// ── RLUnCompWram / RLUnCompVram (0x14 / 0x15) ──────────────────────────────
+
+// RL: width 1 or 2. No return value; writes R0=source end, R1=dest end.
+pub fn do_un_rl(mut cpu: Cpu, mut bus: Bus, width: u64) {
+    let source0 = cpu.raw_reg(0).to_u64()
+    let aligned = (source0 & 0xFFFFFFFC).to_u32()
+    let header = bus.read32(aligned).to_u64()
+    let remaining: u64 = (header & 0xFFFFFF00) >> 8
+    let padding: i64 = ((4 - (remaining & 3)) & 3).to_i64()
+    let source = (source0 + 4) & 0xFFFFFFFF
+    let dest = cpu.raw_reg(1).to_u64()
+    let halfword: u64 = 0
+    let rem = remaining
+    while rem > 0 {
+        let blockheader = bus.read8(source.to_u32()).to_u64()
+        source = (source + 1) & 0xFFFFFFFF
+        if (blockheader & 0x80) != 0 {
+            let n = (blockheader & 0x7F) + 3
+            let block = bus.read8(source.to_u32()).to_u64()
+            source = (source + 1) & 0xFFFFFFFF
+            let left = n
+            while left > 0 && rem > 0 {
+                rem -= 1
+                if width == 2 {
+                    if (dest & 1) != 0 {
+                        halfword = (halfword & 0xFF) | (block << 8)
+                        let out_addr = ((dest ^ 1) & 0xFFFFFFFF).to_u32()
+                        bus.write16(out_addr, (halfword & 0xFFFF).to_u16())
+                    } else {
+                        halfword = block
+                    }
+                } else {
+                    bus.write8(dest.to_u32(), (block & 0xFF).to_u8())
+                }
+                dest = (dest + 1) & 0xFFFFFFFF
+                left -= 1
+            }
+        } else {
+            let n = blockheader + 1
+            let left = n
+            while left > 0 && rem > 0 {
+                rem -= 1
+                let byte = bus.read8(source.to_u32()).to_u64()
+                source = (source + 1) & 0xFFFFFFFF
+                if width == 2 {
+                    if (dest & 1) != 0 {
+                        halfword = (halfword & 0xFF) | (byte << 8)
+                        let out_addr = ((dest ^ 1) & 0xFFFFFFFF).to_u32()
+                        bus.write16(out_addr, (halfword & 0xFFFF).to_u16())
+                    } else {
+                        halfword = byte
+                    }
+                } else {
+                    bus.write8(dest.to_u32(), (byte & 0xFF).to_u8())
+                }
+                dest = (dest + 1) & 0xFFFFFFFF
+                left -= 1
+            }
+        }
+    }
+    let pad = padding
+    if width == 2 {
+        if (dest & 1) != 0 {
+            pad -= 1
+            dest = (dest + 1) & 0xFFFFFFFF
+        }
+        while pad > 0 {
+            bus.write16(dest.to_u32(), 0)
+            pad -= 2
+            dest = (dest + 2) & 0xFFFFFFFF
+        }
+    } else {
+        while pad > 0 {
+            bus.write8(dest.to_u32(), 0)
+            pad -= 1
+            dest = (dest + 1) & 0xFFFFFFFF
+        }
+    }
+    cpu.set_raw_reg(0, (source & 0xFFFFFFFF).to_u32())
+    cpu.set_raw_reg(1, (dest & 0xFFFFFFFF).to_u32())
+}
+
+// ── Diff8bit/16bitUnFilter (0x16 / 0x17 / 0x18) ────────────────────────────
+
+// Diff8bitUnFilterWram (1,1), Vram (1,2), Diff16bitUnFilter (2,2): writes
+// R0=source end, R1=dest end.
+pub fn do_un_filter(mut cpu: Cpu, mut bus: Bus, inwidth: u64, outwidth: u64) {
+    let source0 = cpu.raw_reg(0).to_u64() & 0xFFFFFFFC
+    let dest0 = cpu.raw_reg(1).to_u64()
+    let header = bus.read32(source0.to_u32()).to_u64()
+    let rem: i64 = ((header >> 8) & 0xFFFFFF).to_i64()
+    let halfword: u64 = 0
+    let old: u64 = 0
+    let source = (source0 + 4) & 0xFFFFFFFF
+    let dest = dest0
+    while rem > 0 {
+        let raw: u64 = if inwidth == 1 {
+            bus.read8(source.to_u32()).to_u64()
+        } else {
+            bus.read16(source.to_u32()).to_u64()
+        }
+        let nw = (raw + old) & 0xFFFF
+        if outwidth > inwidth {
+            halfword = ((halfword >> 8) | ((nw & 0xFF) << 8)) & 0xFFFF
+            if (source & 1) != 0 {
+                bus.write16(dest.to_u32(), (halfword & 0xFFFF).to_u16())
+                dest = (dest + outwidth) & 0xFFFFFFFF
+                rem -= outwidth.to_i64()
+            }
+        } else if outwidth == 1 {
+            bus.write8(dest.to_u32(), (nw & 0xFF).to_u8())
+            dest = (dest + outwidth) & 0xFFFFFFFF
+            rem -= outwidth.to_i64()
+        } else {
+            bus.write16(dest.to_u32(), (nw & 0xFFFF).to_u16())
+            dest = (dest + outwidth) & 0xFFFFFFFF
+            rem -= outwidth.to_i64()
+        }
+        old = nw
+        source = (source + inwidth) & 0xFFFFFFFF
+    }
+    cpu.set_raw_reg(0, (source & 0xFFFFFFFF).to_u32())
+    cpu.set_raw_reg(1, (dest & 0xFFFFFFFF).to_u32())
+}
+
+// ── BitUnPack (0x10) ───────────────────────────────────────────────────────
+
+// BitUnPack: R0=src, R1=dst, R2=info block. Writes R0=source end, R1=dest end.
+pub fn do_un_bit_pack(mut cpu: Cpu, mut bus: Bus) {
+    let source0 = cpu.raw_reg(0).to_u64()
+    let dest0 = cpu.raw_reg(1).to_u64()
+    let info = cpu.raw_reg(2).to_u64()
+    let source_len = bus.read16(info.to_u32()).to_u64()
+    let source_width = bus.read8(((info + 2) & 0xFFFFFFFF).to_u32()).to_u64()
+    let dest_width = bus.read8(((info + 3) & 0xFFFFFFFF).to_u32()).to_u64()
+    if !(source_width == 1 || source_width == 2 || source_width == 4 || source_width == 8) { return }
+    if !(dest_width == 1 || dest_width == 2 || dest_width == 4 || dest_width == 8 || dest_width == 16 || dest_width == 32) { return }
+    let bias = bus.read32(((info + 4) & 0xFFFFFFFF).to_u32()).to_u64()
+    let in_byte: u64 = 0
+    let out_word: u64 = 0
+    let bits_remaining: u64 = 0
+    let bits_eaten: u64 = 0
+    let source = source0
+    let dest = dest0
+    let remaining = source_len
+    while remaining > 0 || bits_remaining != 0 {
+        if bits_remaining == 0 {
+            in_byte = bus.read8(source.to_u32()).to_u64()
+            bits_remaining = 8
+            source = (source + 1) & 0xFFFFFFFF
+            remaining -= 1
+        }
+        let mask = (1u64 << source_width) - 1
+        let scaled0 = in_byte & mask
+        in_byte = (in_byte >> source_width) & 0xFF
+        let scaled = if scaled0 != 0 || (bias & 0x80000000) != 0 {
+            scaled0 + (bias & 0x7FFFFFFF)
+        } else {
+            scaled0
+        }
+        bits_remaining -= source_width
+        out_word = (out_word | ((scaled << bits_eaten) & 0xFFFFFFFF)) & 0xFFFFFFFF
+        bits_eaten += dest_width
+        if bits_eaten == 32 {
+            bus.write32(dest.to_u32(), (out_word & 0xFFFFFFFF).to_u32())
+            bits_eaten = 0
+            out_word = 0
+            dest = (dest + 4) & 0xFFFFFFFF
+        }
+    }
+    cpu.set_raw_reg(0, (source & 0xFFFFFFFF).to_u32())
+    cpu.set_raw_reg(1, (dest & 0xFFFFFFFF).to_u32())
+}

@@ -1,0 +1,39 @@
+namespace mf.core
+
+// SHA-1 known-answer tests (FIPS 180-4 vectors and block-boundary lengths).
+
+test "sha1: standard vectors" {
+    let empty = std.bytes.of_str("")
+    assert sha1_hex(empty.view_of()) == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    let abc = std.bytes.of_str("abc")
+    assert sha1_hex(abc.view_of()) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    let fox = std.bytes.of_str("The quick brown fox jumps over the lazy dog")
+    assert sha1_hex(fox.view_of()) == "2fd4e1c67a2d28fced849ee1bb76e7391b93eb12"
+    let two = std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    assert sha1_hex(two.view_of()) == "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+}
+
+test "sha1: padding boundaries around 56 and 64 bytes" {
+    let a55 = std.bytes.of_str(std.text.repeat("a", 55))
+    assert sha1_hex(a55.view_of()) == "c1c8bbdc22796e28c0e15163d20899b65621d65a"
+    let a56 = std.bytes.of_str(std.text.repeat("a", 56))
+    assert sha1_hex(a56.view_of()) == "c2db330f6083854c99d4b5bfb6e8f29f201be699"
+    let a63 = std.bytes.of_str(std.text.repeat("a", 63))
+    assert sha1_hex(a63.view_of()) == "03f09f5b158a7a8cdad920bddc29b81c18a551f5"
+    let a64 = std.bytes.of_str(std.text.repeat("a", 64))
+    assert sha1_hex(a64.view_of()) == "0098ba824b5c16427bd7a1122a5a442a25ec644d"
+    let a65 = std.bytes.of_str(std.text.repeat("a", 65))
+    assert sha1_hex(a65.view_of()) == "11655326c708d70319be2610e8a57d9a5b959d3b"
+    let a119 = std.bytes.of_str(std.text.repeat("a", 119))
+    assert sha1_hex(a119.view_of()) == "ee971065aaa017e0632a8ca6c77bb3bf8b1dfc56"
+    let a120 = std.bytes.of_str(std.text.repeat("a", 120))
+    assert sha1_hex(a120.view_of()) == "f34c1488385346a55709ba056ddd08280dd4c6d6"
+}
+
+test "sha1: digest size and hex helper" {
+    let abc = std.bytes.of_str("abc")
+    let digest = sha1(abc.view_of())
+    assert digest.len() == 20
+    assert hex([0, 15, 16, 255]) == "000f10ff"
+    assert sha1_hex(abc.view_of()).len() == 40
+}

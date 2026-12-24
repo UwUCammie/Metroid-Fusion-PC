@@ -1,0 +1,131 @@
+namespace mf.core
+
+// Parity tests for config_ini.blood against src/mf_options.cpp and
+// recomp-ui/launcher_ini.inc.
+
+test "reads exact keys, last one wins" {
+    let text = "[MetroidFusion]\nlighting = 2\nlighting = 3\nlighting_extra = 1\n"
+    let ini = Ini.parse(text)
+    assert (ini.get(OPTIONS_SECTION, "lighting") ?? "") == "3"
+    assert (ini.get(OPTIONS_SECTION, "lighting_extra") ?? "") == "1"
+    assert (ini.get(OPTIONS_SECTION, "light") ?? "") == ""
+}
+
+test "comments, BOM, whitespace and other sections" {
+    let bom = std.text.from_utf8_slice([239, 187, 191])?
+    let text = "$bom[MetroidFusion]\n; lighting = 9\n# lighting = 8\n   lighting   =   1  \n[Other]\nlighting = 0\n"
+    let ini = Ini.parse(text)
+    assert (ini.get(OPTIONS_SECTION, "lighting") ?? "") == "1"
+}
+
+test "bool: only 1 is on, like the C++ reader" {
+    let ini = Ini.parse("[MetroidFusion]\na = 1\nb = 0\nc = true\nd = 2\n")
+    assert ini.option_bool("a", false)
+    assert !ini.option_bool("b", true)
+    assert !ini.option_bool("c", true)
+    assert !ini.option_bool("d", true)
+    assert ini.option_bool("missing", true)
+    assert !ini.option_bool("missing", false)
+}
+
+test "level: atoi prefix, clamp and fallbacks" {
+    let ini = Ini.parse("[MetroidFusion]\na = 50abc\nb = 250\nc = -3\nd = x\ne = \n")
+    assert ini.option_level("a", 100) == 50
+    assert ini.option_level("b", 100) == 100
+    assert ini.option_level("c", 100) == 100
+    assert ini.option_level("d", 40) == 40
+    assert ini.option_level("e", 40) == 40
+    assert ini.option_level("missing", 70) == 70
+}
+
+test "choice clamps into range" {
+    let ini = Ini.parse("[MetroidFusion]\nsax = 9\n")
+    assert ini.option_choice("sax", 4) == 3
+    ini.set_option_choice("other", 9, 4)
+    assert ini.option_choice("other", 4) == 3
+    assert ini.option_choice("missing", 4) == 0
+}
+
+test "text keeps quotes and falls back" {
+    let ini = Ini.parse("[MetroidFusion]\nhd_pack = \"Pixels 2x\"\n")
+    assert ini.option_text("hd_pack", "") == "\"Pixels 2x\""
+    assert ini.option_text("missing", "none") == "none"
+}
+
+test "write replaces only that line and keeps comments" {
+    let text = "; top\n[MetroidFusion]\nlighting = 0\n; keep me\nx = y\n[Other]\nlighting = 5\n"
+    let ini = Ini.parse(text)
+    ini.set_option_level("lighting", 3)
+    let out = ini.to_text()
+    assert out.contains("lighting = 3\n")
+    assert out.contains("; top\n")
+    assert out.contains("; keep me\n")
+    assert out.contains("[Other]\nlighting = 5\n")
+}
+
+test "write prefers an active line over a commented placeholder" {
+    let text = "[MetroidFusion]\n# lighting = 0\nlighting = 1\n"
+    let ini = Ini.parse(text)
+    ini.set_option_level("lighting", 2)
+    let out = ini.to_text()
+    assert out.contains("# lighting = 0\n")
+    assert out.contains("lighting = 2\n")
+}
+
+test "write replaces a commented placeholder when it is the only one" {
+    let text = "[MetroidFusion]\n# lighting = 0\n"
+    let ini = Ini.parse(text)
+    ini.set_option_level("lighting", 2)
+    let out = ini.to_text()
+    assert !out.contains("# lighting = 0")
+    assert out.contains("lighting = 2\n")
+}
+
+test "write inserts before the section's trailing blanks" {
+    let text = "[MetroidFusion]\na = 1\n\n\n[Other]\nb = 2\n"
+    let ini = Ini.parse(text)
+    ini.set_option_bool("c", true)
+    assert ini.to_text() == "[MetroidFusion]\na = 1\nc = 1\n\n\n[Other]\nb = 2\n"
+}
+
+test "write creates a missing section with a blank separator" {
+    let ini = Ini.parse("[A]\nx = 1\n")
+    ini.set_option_level("lighting", 2)
+    assert ini.to_text() == "[A]\nx = 1\n\n[MetroidFusion]\nlighting = 2\n"
+}
+
+test "section and key matching is case-insensitive when writing" {
+    let ini = Ini.parse("[metroidfusion]\nLIGHTING = 0\n")
+    ini.set_option_level("lighting", 1)
+    assert ini.to_text() == "[metroidfusion]\nlighting = 1\n"
+}
+
+test "remove deletes only that key" {
+    let ini = Ini.parse("[MetroidFusion]\na = 1\nb = 2\n")
+    assert ini.remove(OPTIONS_SECTION, "a")
+    assert !ini.remove(OPTIONS_SECTION, "zzz")
+    assert ini.to_text() == "[MetroidFusion]\nb = 2\n"
+    assert (ini.get(OPTIONS_SECTION, "a") ?? "") == ""
+}
+
+test "config save and load round-trip through the file system" {
+    provide { std.sys.MemFs } {
+        let ini = Ini.new()
+        ini.set_option_bool("roaming_sax", true)
+        ini.set_option_level("sax_frequency", 2)
+        ini.save("config.ini")?
+        let back = Ini.load("config.ini")
+        assert back.option_bool("roaming_sax", false)
+        assert back.option_level("sax_frequency", 0) == 2
+        assert back.to_text() == ini.to_text()
+    }
+}
+
+test "missing file reads defaults" {
+    provide { std.sys.MemFs } {
+        let ini = Ini.load("nope.ini")
+        assert ini.line_count() == 0
+        assert !ini.option_bool("x", false)
+        assert ini.option_level("y", 30) == 30
+    }
+}

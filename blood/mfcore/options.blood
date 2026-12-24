@@ -1,0 +1,75 @@
+namespace mf.core
+
+// Typed options over config.ini [MetroidFusion].
+//
+// Mirrors src/mf_options.cpp read_option_default / read_level / read_string
+// and the launcher_ini write path, so an existing config.ini is read exactly
+// as the C++ build reads it.
+
+pub const OPTIONS_SECTION: str = "MetroidFusion"
+
+// Nonzero = on, like the C++ `val == "1"`: any other value (including a
+// missing key) is off, unless `default` says otherwise when missing.
+pub fn Ini.option_bool(ini: Ini, key: str, default: bool) -> bool {
+    if ini.get(OPTIONS_SECTION, key) is .Some(value) {
+        return value == "1"
+    }
+    default
+}
+
+// 0-100 (100 = as the game plays it). A missing key or a value that does not
+// start with a digit falls back to `default`; otherwise atoi + clamp.
+pub fn Ini.option_level(ini: Ini, key: str, default: u64) -> u64 {
+    if ini.get(OPTIONS_SECTION, key) is .Some(value) {
+        let text = value.trim()
+        if text.is_empty() { return default }
+        if !is_digit(text.byte(0)) { return default }
+        return std.num.clamp(atoi_digits(text), 0, 100)
+    }
+    default
+}
+
+// A string option, empty when missing. Quotes are kept, as in the C++ reader.
+pub fn Ini.option_text(ini: Ini, key: str, default: str) -> str {
+    ini.get(OPTIONS_SECTION, key) ?? default
+}
+
+pub fn Ini.set_option_bool(mut ini: Ini, key: str, on: bool) {
+    ini.set(OPTIONS_SECTION, key, if on { "1" } else { "0" })
+}
+
+pub fn Ini.set_option_level(mut ini: Ini, key: str, level: u64) {
+    ini.set(OPTIONS_SECTION, key, std.text.show(std.num.clamp(level, 0, 100)))
+}
+
+pub fn Ini.set_option_text(mut ini: Ini, key: str, value: str) {
+    ini.set(OPTIONS_SECTION, key, value)
+}
+
+// A choice is stored as its index (0-based), clamped to `count - 1`; the C++
+// dropdowns read it back with read_level and clamp again.
+pub fn Ini.option_choice(ini: Ini, key: str, count: u64) -> u64 {
+    let value = ini.option_level(key, 0)
+    if count == 0 { return 0 }
+    std.num.clamp(value, 0, count - 1)
+}
+
+pub fn Ini.set_option_choice(mut ini: Ini, key: str, index: u64, count: u64) {
+    let last = if count == 0 { 0 } else { count - 1 }
+    ini.set_option_level(key, std.num.clamp(index, 0, last))
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+// C atoi for a non-negative prefix: stops at the first non-digit.
+fn atoi_digits(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !is_digit(b) { break }
+        n = n * 10 + (b - 48).to_u64()
+    }
+    n
+}

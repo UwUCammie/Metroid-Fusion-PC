@@ -1,0 +1,159 @@
+namespace mf.core
+
+// Tests for arm_cycles.blood: instr_cycle_base and mul_wait_cycles against
+// arm-recomp-core's profiles/armv4t_gba/arm_ir.cpp.
+
+test "cycles: data-processing ops cost 1" {
+    assert instr_cycle_base(.And) == 1
+    assert instr_cycle_base(.Eor) == 1
+    assert instr_cycle_base(.Sub) == 1
+    assert instr_cycle_base(.Rsb) == 1
+    assert instr_cycle_base(.Add) == 1
+    assert instr_cycle_base(.Adc) == 1
+    assert instr_cycle_base(.Sbc) == 1
+    assert instr_cycle_base(.Rsc) == 1
+    assert instr_cycle_base(.Tst) == 1
+    assert instr_cycle_base(.Teq) == 1
+    assert instr_cycle_base(.Cmp) == 1
+    assert instr_cycle_base(.Cmn) == 1
+    assert instr_cycle_base(.Orr) == 1
+    assert instr_cycle_base(.Mov) == 1
+    assert instr_cycle_base(.Bic) == 1
+    assert instr_cycle_base(.Mvn) == 1
+}
+
+test "cycles: psr transfer ops cost 1" {
+    assert instr_cycle_base(.Mrs) == 1
+    assert instr_cycle_base(.Msr) == 1
+}
+
+test "cycles: branch ops cost 3 and bl prefix cost 1" {
+    assert instr_cycle_base(.B) == 3
+    assert instr_cycle_base(.Bl) == 3
+    assert instr_cycle_base(.Bx) == 3
+    assert instr_cycle_base(.BlSuffix) == 3
+    assert instr_cycle_base(.BlPrefix) == 1
+}
+
+test "cycles: single and halfword loads cost 2, stores cost 1" {
+    assert instr_cycle_base(.Ldr) == 2
+    assert instr_cycle_base(.Ldrb) == 2
+    assert instr_cycle_base(.Ldrh) == 2
+    assert instr_cycle_base(.Ldrsb) == 2
+    assert instr_cycle_base(.Ldrsh) == 2
+    assert instr_cycle_base(.Str) == 1
+    assert instr_cycle_base(.Strb) == 1
+    assert instr_cycle_base(.Strh) == 1
+}
+
+test "cycles: block transfers ldm 2, stm 1" {
+    assert instr_cycle_base(.Ldm) == 2
+    assert instr_cycle_base(.Stm) == 1
+}
+
+test "cycles: swap ops cost 3" {
+    assert instr_cycle_base(.Swp) == 3
+    assert instr_cycle_base(.Swpb) == 3
+}
+
+test "cycles: multiply family base cost 1" {
+    assert instr_cycle_base(.Mul) == 1
+    assert instr_cycle_base(.Mla) == 1
+    assert instr_cycle_base(.Umull) == 1
+    assert instr_cycle_base(.Umlal) == 1
+    assert instr_cycle_base(.Smull) == 1
+    assert instr_cycle_base(.Smlal) == 1
+}
+
+test "cycles: swi 3, undefined 1" {
+    assert instr_cycle_base(.Swi) == 3
+    assert instr_cycle_base(.Undefined) == 1
+}
+
+test "cycles: signed mul wait boundary 31..8 zero and ones" {
+    // bits 31..8 all zero: 1 cycle
+    assert mul_wait_cycles(0x00000000, .Signed, 0) == 1
+    assert mul_wait_cycles(0x000000FF, .Signed, 0) == 1
+    // bits 31..8 all one: 1 cycle
+    assert mul_wait_cycles(0xFFFFFF00, .Signed, 0) == 1
+    assert mul_wait_cycles(0xFFFFFFFF, .Signed, 0) == 1
+}
+
+test "cycles: signed mul wait boundary 31..16" {
+    // bits 31..8 not uniform but 31..16 all zero: 2 cycles
+    assert mul_wait_cycles(0x00000100, .Signed, 0) == 2
+    assert mul_wait_cycles(0x0000FFFF, .Signed, 0) == 2
+    // 31..16 all one: 2 cycles
+    assert mul_wait_cycles(0xFFFF0000, .Signed, 0) == 2
+    assert mul_wait_cycles(0xFFFF0100, .Signed, 0) == 2
+    // 31..16 all one but 31..24 is all one too: still stops at 2 above;
+    // 0xFFFE0100 has 31..16 mixed, so it drops to the 31..24 check (3).
+    assert mul_wait_cycles(0xFFFE0100, .Signed, 0) == 3
+}
+
+test "cycles: signed mul wait boundary 31..24 and full" {
+    // 31..16 mixed but 31..24 all zero: 3 cycles
+    assert mul_wait_cycles(0x00010000, .Signed, 0) == 3
+    assert mul_wait_cycles(0x00FF0000, .Signed, 0) == 3
+    assert mul_wait_cycles(0x0001FFFF, .Signed, 0) == 3
+    // 31..24 all one: 3 cycles
+    assert mul_wait_cycles(0xFF000000, .Signed, 0) == 3
+    assert mul_wait_cycles(0xFF00FFFF, .Signed, 0) == 3
+    assert mul_wait_cycles(0xFF010000, .Signed, 0) == 3
+    // 31..24 mixed: 4 cycles
+    assert mul_wait_cycles(0xFE000000, .Signed, 0) == 4
+    assert mul_wait_cycles(0x7F000000, .Signed, 0) == 4
+    assert mul_wait_cycles(0x01000000, .Signed, 0) == 4
+    assert mul_wait_cycles(0x80000000, .Signed, 0) == 4
+    assert mul_wait_cycles(0x12345678, .Signed, 0) == 4
+}
+
+test "cycles: signed mul wait ignores the all-ones forms that are not 31..h" {
+    // 0xFFFF0001: 31..8 is neither all-zero nor all-one, 31..16 is
+    // all-ones -> 2.
+    assert mul_wait_cycles(0xFFFF0001, .Signed, 0) == 2
+    // 0xFFFFFF01 has bits 31..8 all ones -> 1 cycle.
+    assert mul_wait_cycles(0xFFFFFF01, .Signed, 0) == 1
+    // 0xFFFFFE01: 31..8 is not uniform; 31..16 is all-ones -> 2.
+    assert mul_wait_cycles(0xFFFFFE01, .Signed, 0) == 2
+    // 0x000000FF + high garbage at bit 8: 31..16 zero -> 2.
+    assert mul_wait_cycles(0x000001FF, .Signed, 0) == 2
+}
+
+test "cycles: unsigned mul wait only counts leading zeros" {
+    // bits 31..8 all zero: 1 cycle
+    assert mul_wait_cycles(0x00000000, .Unsigned, 0) == 1
+    assert mul_wait_cycles(0x000000FF, .Unsigned, 0) == 1
+    // 31..16 zero, bit 8+ set: 2 cycles
+    assert mul_wait_cycles(0x00000100, .Unsigned, 0) == 2
+    assert mul_wait_cycles(0x0000FFFF, .Unsigned, 0) == 2
+    // 31..24 zero: 3 cycles
+    assert mul_wait_cycles(0x00010000, .Unsigned, 0) == 3
+    assert mul_wait_cycles(0x00FF0000, .Unsigned, 0) == 3
+    // high byte set: 4 cycles
+    assert mul_wait_cycles(0x01000000, .Unsigned, 0) == 4
+    assert mul_wait_cycles(0x7F000000, .Unsigned, 0) == 4
+    assert mul_wait_cycles(0x80000000, .Unsigned, 0) == 4
+    assert mul_wait_cycles(0x800000FF, .Unsigned, 0) == 4
+}
+
+test "cycles: unsigned mul does not early-terminate on leading ones" {
+    // All-ones upper bytes: unsigned only checks zeros, so these fall
+    // through to the 4-cycle case.
+    assert mul_wait_cycles(0xFFFFFF00, .Unsigned, 0) == 4
+    assert mul_wait_cycles(0xFFFF0000, .Unsigned, 0) == 4
+    assert mul_wait_cycles(0xFF000000, .Unsigned, 0) == 4
+    assert mul_wait_cycles(0xFFFFFFFF, .Unsigned, 0) == 4
+}
+
+test "cycles: mul wait extra is added for mla and long forms" {
+    // extra 0: MUL, SMULL, UMULL
+    assert mul_wait_cycles(0x00000005, .Signed, 0) == 1
+    // extra 1: MLA
+    assert mul_wait_cycles(0x00000005, .Signed, 1) == 2
+    assert mul_wait_cycles(0x12345678, .Signed, 1) == 5
+    // extra 2: UMLAL / SMLAL
+    assert mul_wait_cycles(0x00000005, .Signed, 2) == 3
+    assert mul_wait_cycles(0xFFFFFF00, .Unsigned, 2) == 6
+    assert mul_wait_cycles(0x00000100, .Unsigned, 2) == 4
+}

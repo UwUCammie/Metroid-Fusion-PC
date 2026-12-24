@@ -1,0 +1,149 @@
+namespace mf.core
+
+// HD tile packs (hd_packs/<name>): pack.ini scale and one indexed PNG per
+// tile, named by the 16-hex FNV-1a 64 hash of the tile's raw pixel bytes.
+//
+// Port of the manifest half of src/mf_hd_pack.cpp: the hash, the file name
+// format, the pack.ini scale rule and the directory scan. PNG decoding and
+// the renderer are later phases.
+
+pub const FNV_OFFSET: u64 = 0xCBF29CE484222325
+pub const FNV_PRIME: u64 = 0x100000001B3
+
+// FNV-1a 64 of a tile's raw bytes (32 for 4bpp, 64 for 8bpp): the pack key.
+@overflow(wrap)
+pub fn tile_hash(raw: [u8]) -> u64 {
+    let h = FNV_OFFSET
+    for i in 0..raw.len() {
+        h = h ^ raw[i].to_u64()
+        h = h * FNV_PRIME
+    }
+    h
+}
+
+// Lowercase 16-hex name for a tile hash, as pack files are named.
+pub fn hash_name(hash: u64) -> str {
+    let out = ""
+    let digits = "0123456789abcdef"
+    let i: u64 = 16
+    while i > 0 {
+        i -= 1
+        let nibble = (hash >> (i * 4)) & 15
+        std.text.push(mut out, hd_slice_owned(digits, nibble, nibble + 1))
+    }
+    out
+}
+
+// A file stem is a pack key when it is exactly 16 hex digits.
+pub fn parse_hash(stem: str) -> Option<u64> {
+    if stem.len() != 16 { return .None }
+    let v: u64 = 0
+    for i in 0..16 {
+        let digit = hex_digit(stem.byte(i)) ?? return .None
+        v = (v << 4) | digit
+    }
+    .Some(v)
+}
+
+// pack.ini `scale`: exactly one digit and 2..4, otherwise 0 (invalid).
+pub fn parse_scale(text: str) -> u64 {
+    let t = text.trim()
+    if t.len() != 1 { return 0 }
+    let b = t.byte(0)
+    if b < 50 || b > 52 { return 0 }
+    b.to_u64() - 48
+}
+
+// The first "scale = N" line of pack.ini. Like the C++ reader when no
+// section is named, keys anywhere in the file count, comments are skipped and
+// section headers are ignored.
+pub fn scale_from_ini(text: str) -> u64 {
+    for line in text.lines() {
+        let t = hd_strip_bom(line).trim()
+        if t.is_empty() { continue }
+        let first = t.byte(0)
+        if first == 59 || first == 35 || first == 91 { continue }
+        let eq = t.find("=") ?? std.u64.MAX
+        if eq == std.u64.MAX { continue }
+        if hd_slice_owned(t, 0, eq).trim() == "scale" {
+            return parse_scale(hd_slice_owned(t, eq + 1, t.len()))
+        }
+    }
+    0
+}
+
+@derive(Copy)
+pub struct Pack {
+    scale: u64,     // 0 = no usable tiles
+    tiles: u64,     // how many distinct tile PNGs
+}
+
+pub fn Pack.scale(p: Pack) -> u64 { p.scale }
+pub fn Pack.tiles(p: Pack) -> u64 { p.tiles }
+
+// Counts distinct tile PNGs in `dir`. The pack's scale is `scale` when at
+// least one tile exists and 0 otherwise, as the C++ loader sets it.
+pub fn scan_dir(dir: str, scale: u64) -> Pack needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hashes = scan_hashes(dir)?
+    let tiles = hashes.len()
+    Pack { scale: if tiles == 0 { 0 } else { scale }, tiles }
+}
+
+// The distinct hashes in directory order (std.sys.SystemFs sorts by name).
+// Files without a ".png" extension in any case or a 16-hex stem are skipped.
+pub fn scan_hashes(dir: str) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    let seen = Map.new<u64, bool>()
+    let hashes = Vec.new<u64>()
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if !(entry.kind is .File) { continue }
+        if !has_png_extension(entry.name) { continue }
+        let hash = parse_hash(stem_of(entry.name)) ?? continue
+        if seen.contains(hash) { continue }
+        seen.insert(hash, true)
+        hashes.push(hash)
+    }
+    hashes
+}
+
+fn has_png_extension(name: str) -> bool {
+    let dot = name.rfind(".") ?? std.u64.MAX
+    if dot == std.u64.MAX { return false }
+    let ext = hd_slice_owned(name, dot, name.len())
+    if ext.len() != 4 { return false }
+    ext.byte(0) == 46 &&
+        lower_ascii_byte(ext.byte(1)) == 112 &&
+        lower_ascii_byte(ext.byte(2)) == 110 &&
+        lower_ascii_byte(ext.byte(3)) == 103
+}
+
+fn stem_of(name: str) -> str {
+    let dot = name.rfind(".") ?? return name.clone()
+    if dot == 0 { return "" }
+    hd_slice_owned(name, 0, dot)
+}
+
+fn hex_digit(b: u8) -> Option<u64> {
+    if b >= 48 && b <= 57 { return .Some(b.to_u64() - 48) }
+    if b >= 97 && b <= 102 { return .Some(b.to_u64() - 87) }
+    if b >= 65 && b <= 70 { return .Some(b.to_u64() - 55) }
+    .None
+}
+
+fn lower_ascii_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn hd_slice_owned(s: str, from: u64, to: u64) -> str {
+    let out = ""
+    std.text.push(mut out, s[from..to])
+    out
+}
+
+fn hd_strip_bom(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 239 && s.byte(1) == 187 && s.byte(2) == 191 {
+        return hd_slice_owned(s, 3, s.len())
+    }
+    s.clone()
+}

@@ -1,0 +1,280 @@
+namespace mf.core
+
+// Replay checkpoint files (replays/current.mfrec, "MFR1").
+//
+// Port of mf_replay_write_checkpoint / mf_replay_read_checkpoint in
+// src/mf_replay.cpp: the same 8-byte header, record tags and byte layout, so
+// a checkpoint written by the C++ build decodes here and the other way round.
+// Floats (times and minimap coordinates) are kept as their raw IEEE-754 bit
+// patterns, which is exactly what the file stores and preserves them exactly.
+
+pub const MAX_SAMPLES: u64 = 4000000
+pub const MAX_MAP_EVENTS: u64 = 4000000
+pub const MAX_ITEM_EVENTS: u64 = 1000000
+const MAP_EMPTY: u64 = 0xA0
+const MAP_TILES: u64 = 1024
+const AREAS: u64 = 7
+
+@derive(Copy)
+pub struct Sample {
+    t: u32,     // f32 bits: seconds of in-game time
+    area: u8,   // 0..6
+    room: u8,
+    brk: bool,  // discontinuity before this sample
+    mx: u32,    // f32 bits: minimap x
+    my: u32,    // f32 bits: minimap y
+}
+
+pub fn Sample.new(t: u32, area: u8, room: u8, brk: bool, mx: u32, my: u32) -> Sample {
+    Sample { t, area, room, brk, mx, my }
+}
+
+pub fn Sample.t(s: Sample) -> u32 { s.t }
+pub fn Sample.area(s: Sample) -> u8 { s.area }
+pub fn Sample.room(s: Sample) -> u8 { s.room }
+pub fn Sample.is_break(s: Sample) -> bool { s.brk }
+pub fn Sample.mx(s: Sample) -> u32 { s.mx }
+pub fn Sample.my(s: Sample) -> u32 { s.my }
+
+@derive(Copy)
+pub struct MapEvent {
+    t: u32,     // f32 bits
+    area: u8,
+    index: u16, // y * 32 + x
+    value: u16, // new tile value
+}
+
+pub fn MapEvent.new(t: u32, area: u8, index: u16, value: u16) -> MapEvent {
+    MapEvent { t, area, index, value }
+}
+
+pub fn MapEvent.t(e: MapEvent) -> u32 { e.t }
+pub fn MapEvent.area(e: MapEvent) -> u8 { e.area }
+pub fn MapEvent.index(e: MapEvent) -> u16 { e.index }
+pub fn MapEvent.value(e: MapEvent) -> u16 { e.value }
+
+pub struct ItemEvent {
+    t: u32,     // f32 bits
+    area: u8,
+    mx: u32,    // f32 bits
+    my: u32,    // f32 bits
+    name: str,
+}
+
+pub fn ItemEvent.new(t: u32, area: u8, mx: u32, my: u32, name: str) -> ItemEvent {
+    ItemEvent { t, area, mx, my, name: name.clone() }
+}
+
+pub fn ItemEvent.t(e: ItemEvent) -> u32 { e.t }
+pub fn ItemEvent.area(e: ItemEvent) -> u8 { e.area }
+pub fn ItemEvent.mx(e: ItemEvent) -> u32 { e.mx }
+pub fn ItemEvent.my(e: ItemEvent) -> u32 { e.my }
+pub fn ItemEvent.name(e: ItemEvent) -> str { e.name.clone() }
+
+pub struct Replay {
+    beaten: bool,
+    samples: Vec<Sample>,
+    map_events: Vec<MapEvent>,
+    item_events: Vec<ItemEvent>,
+}
+
+pub fn Replay.new() -> Replay {
+    Replay {
+        beaten: false,
+        samples: Vec.new<Sample>(),
+        map_events: Vec.new<MapEvent>(),
+        item_events: Vec.new<ItemEvent>(),
+    }
+}
+
+pub fn Replay.is_beaten(r: Replay) -> bool { r.beaten }
+pub fn Replay.set_beaten(mut r: Replay, on: bool) { r.beaten = on }
+pub fn Replay.sample_count(r: Replay) -> u64 { r.samples.len() }
+pub fn Replay.map_event_count(r: Replay) -> u64 { r.map_events.len() }
+pub fn Replay.item_event_count(r: Replay) -> u64 { r.item_events.len() }
+
+pub fn Replay.sample(r: Replay, i: u64) -> Option<Sample> { r.samples.get_cloned(i) }
+pub fn Replay.map_event(r: Replay, i: u64) -> Option<MapEvent> { r.map_events.get_cloned(i) }
+
+// Item events own a string, so this returns a copy of the event's fields.
+pub fn Replay.item_event(r: Replay, i: u64) -> Option<ItemEvent> {
+    if i >= r.item_events.len() { return .None }
+    let e = r.item_events[i]
+    .Some(ItemEvent { t: e.t, area: e.area, mx: e.mx, my: e.my, name: e.name.clone() })
+}
+
+pub fn Replay.add_sample(mut r: Replay, s: Sample) { r.samples.push(s) }
+pub fn Replay.add_map_event(mut r: Replay, e: MapEvent) { r.map_events.push(e) }
+pub fn Replay.add_item_event(mut r: Replay, move e: ItemEvent) { r.item_events.push(e) }
+
+@derive(Copy)
+pub enum ReplayError {
+    BadHeader,
+    Truncated,
+    BadTag,
+    BadArea,
+    BadIndex,
+    TooMany,
+}
+
+// The exact bytes the C++ writer produces for this data.
+pub fn encode(r: Replay) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push(77)  // M
+    out.push(70)  // F
+    out.push(82)  // R
+    out.push(49)  // 1
+    out.push(2)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    if r.beaten { out.push(66) }  // B
+    for i in 0..r.samples.len() {
+        let s = r.samples[i]
+        out.push(83)  // S
+        rpl_u32(mut out, s.t)
+        out.push(s.area)
+        out.push(s.room)
+        out.push(if s.brk { 1 } else { 0 })
+        out.push(0)
+        rpl_u32(mut out, s.mx)
+        rpl_u32(mut out, s.my)
+    }
+    for i in 0..r.map_events.len() {
+        let e = r.map_events[i]
+        out.push(68)  // D
+        rpl_u32(mut out, e.t)
+        out.push(e.area)
+        rpl_u16(mut out, e.index.to_u64())
+        rpl_u16(mut out, e.value.to_u64())
+    }
+    for i in 0..r.item_events.len() {
+        let e = r.item_events[i]
+        let name_bytes = std.bytes.of_str(e.name)
+        let len = if name_bytes.len() > 255 { 255 } else { name_bytes.len() }
+        out.push(73)  // I
+        rpl_u32(mut out, e.t)
+        out.push(e.area)
+        rpl_u32(mut out, e.mx)
+        rpl_u32(mut out, e.my)
+        out.push(len.to_u8())
+        for j in 0..len {
+            out.push(name_bytes[j])
+        }
+    }
+    out
+}
+
+// Decodes a checkpoint; accepts the v1 and v2 headers the C++ reader accepts
+// (v1 "M" map snapshots become map events at time 0).
+pub fn decode(bytes: [u8]) -> Replay fails { ReplayError } {
+    if bytes.len() < 8 { fail .BadHeader }
+    if bytes[0] != 77 || bytes[1] != 70 || bytes[2] != 82 || bytes[3] != 49 {
+        fail .BadHeader
+    }
+    if bytes[4] != 1 && bytes[4] != 2 { fail .BadHeader }
+    let data = Replay.new()
+    let size = bytes.len()
+    let pos: u64 = 8
+    while pos < size {
+        let tag = bytes[pos]
+        pos += 1
+        if tag == 66 {  // B
+            data.beaten = true
+        } else if tag == 83 {  // S
+            if size - pos < 16 { fail .Truncated }
+            let t = rpl_read_u32(bytes, pos)
+            let area = bytes[pos + 4]
+            let room = bytes[pos + 5]
+            let brk = bytes[pos + 6] != 0
+            let mx = rpl_read_u32(bytes, pos + 8)
+            let my = rpl_read_u32(bytes, pos + 12)
+            pos += 16
+            if area.to_u64() >= AREAS { fail .BadArea }
+            data.samples.push(Sample { t, area, room, brk, mx, my })
+            if data.samples.len() > MAX_SAMPLES { fail .TooMany }
+        } else if tag == 68 {  // D
+            if size - pos < 9 { fail .Truncated }
+            let t = rpl_read_u32(bytes, pos)
+            let area = bytes[pos + 4]
+            let index = rpl_read_u16(bytes, pos + 5)
+            let value = rpl_read_u16(bytes, pos + 7)
+            pos += 9
+            if area.to_u64() >= AREAS { fail .BadArea }
+            if index >= MAP_TILES { fail .BadIndex }
+            data.map_events.push(MapEvent {
+                t,
+                area,
+                index: index.to_u16(),
+                value: value.to_u16(),
+            })
+            if data.map_events.len() > MAX_MAP_EVENTS { fail .TooMany }
+        } else if tag == 73 {  // I
+            if size - pos < 14 { fail .Truncated }
+            let t = rpl_read_u32(bytes, pos)
+            let area = bytes[pos + 4]
+            let mx = rpl_read_u32(bytes, pos + 5)
+            let my = rpl_read_u32(bytes, pos + 9)
+            let len = bytes[pos + 13].to_u64()
+            pos += 14
+            if size - pos < len { fail .Truncated }
+            let name = std.text.from_utf8_lossy(bytes[pos..(pos + len)])
+            pos += len
+            if area.to_u64() >= AREAS { fail .BadArea }
+            data.item_events.push(ItemEvent { t, area, mx, my, name })
+            if data.item_events.len() > MAX_ITEM_EVENTS { fail .TooMany }
+        } else if tag == 77 {  // M: v1 minimap snapshot
+            if size - pos < 1 + 2048 { fail .Truncated }
+            let area = bytes[pos]
+            pos += 1
+            if area.to_u64() >= AREAS { fail .BadArea }
+            for i in 0..MAP_TILES {
+                let tile = rpl_read_u16(bytes, pos + i * 2)
+                if tile != MAP_EMPTY {
+                    data.map_events.push(MapEvent {
+                        t: 0,
+                        area,
+                        index: i.to_u16(),
+                        value: tile.to_u16(),
+                    })
+                }
+            }
+            pos += 2048
+            if data.map_events.len() > MAX_MAP_EVENTS { fail .TooMany }
+        } else {
+            fail .BadTag
+        }
+    }
+    data
+}
+
+pub fn replay_accepts(bytes: [u8]) -> bool {
+    try {
+        let _ = decode(bytes)?
+        true
+    } catch {
+        e => { let _ = e; false },
+    }
+}
+
+fn rpl_u16(mut out: Vec<u8>, v: u64) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+}
+
+fn rpl_u32(mut out: Vec<u8>, v: u32) {
+    let w = v.to_u64()
+    out.push((w & 255).to_u8())
+    out.push(((w >> 8) & 255).to_u8())
+    out.push(((w >> 16) & 255).to_u8())
+    out.push(((w >> 24) & 255).to_u8())
+}
+
+fn rpl_read_u16(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() | (bytes[at + 1].to_u64() << 8)
+}
+
+fn rpl_read_u32(bytes: [u8], at: u64) -> u32 {
+    let v = rpl_read_u16(bytes, at) | (rpl_read_u16(bytes, at + 2) << 16)
+    v.to_u32()
+}

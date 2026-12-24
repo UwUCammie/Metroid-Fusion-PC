@@ -1,0 +1,212 @@
+namespace mf.core
+
+// Tests for bios_hle.blood against the C++ bios_hle.cpp (expected values
+// computed from a line-by-line port of the reference algorithms).
+
+fn bh_cpu() -> Cpu {
+    Cpu.new()
+}
+
+test "bios hle: Div and DivArm results and cost" {
+    let cpu = bh_cpu()
+    let b = dummy_bus()
+    cpu.set_raw_reg(0, 100)
+    cpu.set_raw_reg(1, 7)
+    let c1 = bios_hle_swi(mut cpu, mut b, SWI_DIV) ?? 0
+    assert c1 == 63
+    assert cpu.raw_reg(0) == 14
+    assert cpu.raw_reg(1) == 2
+    assert cpu.raw_reg(3) == 14
+    // Negative numerator: C truncation, abs quotient in R3.
+    cpu.set_raw_reg(0, bios_u32(-100))
+    cpu.set_raw_reg(1, 7)
+    let c2 = bios_hle_swi(mut cpu, mut b, SWI_DIV) ?? 0
+    assert c2 == 388
+    assert cpu.raw_reg(0) == 0xFFFFFFF2
+    assert cpu.raw_reg(1) == 0xFFFFFFFE
+    assert cpu.raw_reg(3) == 14
+    // Division by zero.
+    cpu.set_raw_reg(0, 5)
+    cpu.set_raw_reg(1, 0)
+    let _ = bios_hle_swi(mut cpu, mut b, SWI_DIV) ?? 0
+    assert cpu.raw_reg(0) == 1
+    assert cpu.raw_reg(1) == 5
+    assert cpu.raw_reg(3) == 1
+    cpu.set_raw_reg(0, 0xFFFFFFFB)   // -5
+    cpu.set_raw_reg(1, 0)
+    let _ = bios_hle_swi(mut cpu, mut b, SWI_DIV) ?? 0
+    assert cpu.raw_reg(0) == 0xFFFFFFFF
+    assert cpu.raw_reg(1) == 0xFFFFFFFB
+    assert cpu.raw_reg(3) == 1
+    // INT_MIN / -1.
+    cpu.set_raw_reg(0, 0x80000000)
+    cpu.set_raw_reg(1, 0xFFFFFFFF)
+    let _ = bios_hle_swi(mut cpu, mut b, SWI_DIV) ?? 0
+    assert cpu.raw_reg(0) == 0x80000000
+    assert cpu.raw_reg(1) == 0
+    assert cpu.raw_reg(3) == 0x80000000
+    // DivArm takes the denominator in R0 and the numerator in R1.
+    cpu.set_raw_reg(0, 7)
+    cpu.set_raw_reg(1, 100)
+    let c3 = bios_hle_swi(mut cpu, mut b, SWI_DIV_ARM) ?? 0
+    assert c3 == 63
+    assert cpu.raw_reg(0) == 14
+    assert cpu.raw_reg(1) == 2
+}
+
+fn dummy_bus() -> Bus {
+    let bios = std.bytes.Bytes.new()
+    let rom = std.bytes.Bytes.new()
+    Bus.new(bios.view_of(), rom.view_of(), 0)
+}
+
+test "bios hle: Sqrt values and cycle counts" {
+    let r0 = bios_sqrt(0)
+    assert r0.value() == 0
+    assert r0.cycles() == 53
+    let r1 = bios_sqrt(1)
+    assert r1.value() == 1
+    assert r1.cycles() == 34
+    let r2 = bios_sqrt(2)
+    assert r2.value() == 1
+    assert r2.cycles() == 67
+    let r4 = bios_sqrt(4)
+    assert r4.value() == 2
+    assert r4.cycles() == 48
+    let r15 = bios_sqrt(15)
+    assert r15.value() == 3
+    assert r15.cycles() == 104
+    let r16 = bios_sqrt(16)
+    assert r16.value() == 4
+    assert r16.cycles() == 67
+    let r64k = bios_sqrt(0x10000)
+    assert r64k.value() == 256
+    assert r64k.cycles() == 181
+    let rmax = bios_sqrt(0xFFFFFFFF)
+    assert rmax.value() == 65535
+    assert rmax.cycles() == 552
+    let rm = bios_sqrt(1000000)
+    assert rm.value() == 1000
+    assert rm.cycles() == 347
+}
+
+test "bios hle: ArcTan and ArcTan2" {
+    let a0 = bios_arctan(0)
+    assert a0.value() == 0
+    assert a0.r1() == 0
+    assert a0.r3() == 41721
+    assert a0.cycles() == 45
+    let a4k = bios_arctan(0x1000)
+    assert (a4k.value() & 0xFFFF) == 0x9FB
+    assert a4k.r1() == -1024
+    assert a4k.r3() == 40883
+    assert a4k.cycles() == 62
+    let am4k = bios_arctan(-0x1000)
+    assert (am4k.value() & 0xFFFF) == 0xF604
+    let a16k = bios_arctan(0x4000)
+    assert (a16k.value() & 0xFFFF) == 0x2000
+
+    // ArcTan2 special cases (no _ArcTan call).
+    let t00 = bios_arctan2(0, 0, 0)
+    assert t00.value() == 0
+    assert t00.cycles() == 11
+    let tneg = bios_arctan2(-3, 0, 0)
+    assert (tneg.value() & 0xFFFF) == 0x8000
+    let tup = bios_arctan2(0, 7, 0)
+    assert (tup.value() & 0xFFFF) == 0x4000
+    let tdn = bios_arctan2(0, -7, 0)
+    assert (tdn.value() & 0xFFFF) == 0xC000
+
+    // Quadrants.
+    let q1 = bios_arctan2(1, 1, 0)
+    assert (q1.value() & 0xFFFF) == 0x2000
+    assert q1.r1() == -16384
+    assert q1.cycles() == 67
+    let q2 = bios_arctan2(-1, 1, 0)
+    assert (q2.value() & 0xFFFF) == 0x6000
+    let q3 = bios_arctan2(-1, -1, 0)
+    assert (q3.value() & 0xFFFF) == 0xA000
+    let q4 = bios_arctan2(1, -1, 0)
+    assert (q4.value() & 0xFFFF) == 0xE000
+}
+
+test "bios hle: ArcTan SWI register layout" {
+    let cpu = bh_cpu()
+    let b = dummy_bus()
+    cpu.set_raw_reg(0, 0x1000)
+    let cost = bios_hle_swi(mut cpu, mut b, SWI_ARCTAN) ?? 0
+    assert cost == 62
+    assert cpu.raw_reg(0) == 0x9FB
+    assert cpu.raw_reg(1) == bios_u32(-1024)
+    assert cpu.raw_reg(3) == 40883
+    cpu.set_raw_reg(0, 1)
+    cpu.set_raw_reg(1, 1)
+    let cost2 = bios_hle_swi(mut cpu, mut b, SWI_ARCTAN2) ?? 0
+    assert cost2 == 67
+    assert cpu.raw_reg(0) == 0x2000
+    assert cpu.raw_reg(1) == bios_u32(-16384)
+    assert cpu.raw_reg(3) == 0x170
+}
+
+test "bios hle: GetBiosChecksum and SoundBias" {
+    let cpu = bh_cpu()
+    let b = dummy_bus()
+    let cost = bios_hle_swi(mut cpu, mut b, SWI_GET_BIOS_CHECKSUM) ?? 0
+    assert cost == 45
+    assert cpu.raw_reg(0) == 0xBAAE187F
+    assert cpu.raw_reg(1) == 1
+    assert cpu.raw_reg(3) == 0x4000
+    assert (bios_hle_swi(mut cpu, mut b, SWI_SOUND_BIAS) ?? 0) == 45
+}
+
+test "bios hle: unknown SWIs fall through to the real BIOS" {
+    let cpu = bh_cpu()
+    let b = dummy_bus()
+    assert bios_hle_swi(mut cpu, mut b, SWI_HALT).is_none()
+    assert bios_hle_swi(mut cpu, mut b, SWI_VBLANK_INTR_WAIT).is_none()
+    assert bios_hle_swi(mut cpu, mut b, SWI_INTR_WAIT).is_none()
+    assert bios_hle_swi(mut cpu, mut b, SWI_SOFT_RESET).is_none()
+    assert bios_hle_swi(mut cpu, mut b, 0x20).is_none()
+}
+
+test "bios hle: CpuSet and CpuFastSet through the dispatcher" {
+    let cpu = bh_cpu()
+    let b = dummy_bus()
+    b.write32(0x02000000, 0x11223344)
+    b.write32(0x02000004, 0x55667788)
+    cpu.set_raw_reg(0, 0x02000000)
+    cpu.set_raw_reg(1, 0x02000100)
+    cpu.set_raw_reg(2, 0x04000002)   // 32-bit, count 2
+    let cost = bios_hle_swi(mut cpu, mut b, SWI_CPU_SET) ?? 0
+    assert cost == 14
+    assert b.read32(0x02000100) == 0x11223344
+    assert b.read32(0x02000104) == 0x55667788
+    // CpuFastSet fill: fixed source (bit 24), 4 words.
+    cpu.set_raw_reg(0, 0x02000000)
+    cpu.set_raw_reg(1, 0x02000200)
+    cpu.set_raw_reg(2, 0x05000004)
+    let cost2 = bios_hle_swi(mut cpu, mut b, SWI_CPU_FAST_SET) ?? 0
+    assert cost2 == 18
+    assert b.read32(0x02000200) == 0x11223344
+    assert b.read32(0x0200020C) == 0x11223344
+}
+
+test "bios hle: SWI numbers decode per state and try_swi resumes after the SWI" {
+    let arm = decode_arm(0xEF060000, 0x08000000)
+    assert swi_number(arm) == 6
+    let thumb = decode_thumb(0xDF06, 0x08000000)
+    assert swi_number(thumb) == 6
+    let cpu = bh_cpu()
+    let b = dummy_bus()
+    cpu.set_raw_reg(0, 100)
+    cpu.set_raw_reg(1, 7)
+    cpu.set_raw_reg(15, 0x08000000)
+    let cost = bios_hle_try_swi(mut cpu, mut b, arm) ?? 0
+    assert cost == 63
+    assert cpu.raw_reg(0) == 14
+    assert cpu.raw_reg(15) == 0x08000004
+    // A SWI the HLE does not service leaves PC alone.
+    let halt = decode_thumb(0xDF02, 0x08000010)
+    assert bios_hle_try_swi(mut cpu, mut b, halt).is_none()
+    assert cpu.raw_reg(15) == 0x08000004
+}
