@@ -7,6 +7,21 @@ endif()
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+
+option(MF_ENABLE_LTO "Enable GCC LTO for shipping Release builds" OFF)
+option(MF_USE_FAST_LINKER "Use mold or ld.lld on Linux host builds when available" ON)
+if(MF_USE_FAST_LINKER AND UNIX AND NOT APPLE AND NOT WIN32 AND NOT CMAKE_CROSSCOMPILING)
+    find_program(MF_MOLD_LINKER mold)
+    find_program(MF_LLD_LINKER ld.lld)
+    if(MF_MOLD_LINKER)
+        add_link_options("-fuse-ld=mold")
+        message(STATUS "MetroidFusionRecomp: using fast linker mold (${MF_MOLD_LINKER})")
+    elseif(MF_LLD_LINKER)
+        add_link_options("-fuse-ld=lld")
+        message(STATUS "MetroidFusionRecomp: using fast linker lld (${MF_LLD_LINKER})")
+    endif()
+endif()
 
 set(GBARECOMP_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/gbarecomp" CACHE PATH "Pinned project framework")
 # The packaged runner loads both cartridge and firmware at runtime.
@@ -52,7 +67,8 @@ endforeach()
 unset(MF_TARGET)
 
 # Optimize calls between the interpreter, scheduler, and devices in GNU release builds.
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
+if(MF_ENABLE_LTO
+        AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
         AND NOT DEFINED CMAKE_INTERPROCEDURAL_OPTIMIZATION
         AND NOT DEFINED CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE)
     include(CheckIPOSupported)
@@ -106,9 +122,10 @@ target_include_directories(MetroidFusionRecomp PRIVATE "${RECOMP_UI_ROOT}/src/co
 target_include_directories(MetroidFusionRecomp PRIVATE "${GBARECOMP_ROOT}/src/runtime" "${GBARECOMP_ROOT}/src/armv4t")
 target_link_gbarecomp_runtime_stack(MetroidFusionRecomp)
 if(GBARECOMP_NETPLAY)
+    include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/GbaNetplayIdentityFast.cmake")
     target_sources(MetroidFusionRecomp PRIVATE src/mf_coop.cpp)
     target_link_libraries(MetroidFusionRecomp PRIVATE gbarecomp_netplay)
-    gbarecomp_target_netplay_identity(MetroidFusionRecomp "${CMAKE_CURRENT_SOURCE_DIR}"
+    mf_target_netplay_identity(MetroidFusionRecomp "${GBARECOMP_ROOT}" "${CMAKE_CURRENT_SOURCE_DIR}"
         "${CMAKE_CURRENT_BINARY_DIR}/no-generated-cartridge")
     set_property(SOURCE src/main.cpp APPEND PROPERTY COMPILE_DEFINITIONS GBAGAME_NETPLAY=1)
 endif()

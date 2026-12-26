@@ -22236,3 +22236,140 @@ index b6826b7..59c0388 100644
                          r_name);
          }
  
+diff --git a/cmake/GbaNetplayIdentity.cmake b/cmake/GbaNetplayIdentity.cmake
+index c14620d..def0622 100644
+--- a/cmake/GbaNetplayIdentity.cmake
++++ b/cmake/GbaNetplayIdentity.cmake
+@@ -1,52 +1,110 @@
+ # Exact source compatibility identity for opted-in game executables. Hash the
+ # generated native bodies, game hooks, runtime/device code and network code;
+ # never substitute a friendly version name or a dirty Git HEAD alone.
++#
++# Runs at build time via a tiny generated translation unit + copy_if_different
++# so editing any source file never triggers CMake VerifyGlobs / RERUN_CMAKE or
++# forces recompilation of src/main.cpp.
++option(GBARECOMP_NETPLAY_FAST_DEV_ID
++    "Use fast git/dev build id instead of hashing all sources" OFF)
++
++function(gbarecomp_target_netplay_identity target game_root generated_root)
++    set(engine_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/..")
++    cmake_path(NORMAL_PATH engine_root)
++    set(_id_dir "${CMAKE_CURRENT_BINARY_DIR}/${target}-netplay")
++    set(_id_header "${_id_dir}/gba_netplay_build_identity.h")
++    set(_id_cpp "${_id_dir}/gba_netplay_build_identity.cpp")
++    set(_id_stamp "${_id_dir}/gba_netplay_build_identity.stamp")
++    set(_id_script "${_id_dir}/generate_identity.cmake")
++
++    file(CONFIGURE OUTPUT "${_id_header}" CONTENT
++        "#pragma once\nextern const char* const g_gbarecomp_netplay_build_id;\n#define GBARECOMP_NETPLAY_BUILD_ID g_gbarecomp_netplay_build_id\n"
++        @ONLY)
++
++    file(CONFIGURE OUTPUT "${_id_script}" CONTENT [=[
+ function(gbarecomp_source_digest source output)
+     file(READ "${source}" contents)
+     string(REPLACE "\r\n" "\n" contents "${contents}")
+     string(SHA256 digest "${contents}")
+     set(${output} "${digest}" PARENT_SCOPE)
+ endfunction()
+-function(gbarecomp_target_netplay_identity target game_root generated_root)
+-    set(engine_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/..")
+-    cmake_path(NORMAL_PATH engine_root)
++if(FAST_DEV_ID)
++    set(_git_head "unknown")
++    find_program(_git_exe git)
++    if(_git_exe)
++        execute_process(
++            COMMAND "${_git_exe}" -C "${GAME_ROOT}" rev-parse --short=12 HEAD
++            OUTPUT_VARIABLE _git_out
++            OUTPUT_STRIP_TRAILING_WHITESPACE
++            ERROR_QUIET
++            RESULT_VARIABLE _git_rc
++        )
++        if(_git_rc EQUAL 0 AND NOT _git_out STREQUAL "")
++            set(_git_head "${_git_out}")
++        endif()
++    endif()
++    set(digest "dev-${_git_head}")
++else()
+     set(identity "gba-source-identity/2\n")
+     foreach(group engine game generated network rollback)
+         if(group STREQUAL "engine")
+-            set(root "${engine_root}/src")
++            set(root "${ENGINE_ROOT}/src")
+         elseif(group STREQUAL "game")
+-            set(root "${game_root}/src")
++            set(root "${GAME_ROOT}/src")
+         elseif(group STREQUAL "generated")
+-            set(root "${generated_root}")
++            set(root "${GENERATED_ROOT}")
+         elseif(group STREQUAL "network")
+-            set(root "${engine_root}/external/recomp-net")
++            set(root "${ENGINE_ROOT}/external/recomp-net")
+         else()
+-            set(root "${engine_root}/external/rbengine")
++            set(root "${ENGINE_ROOT}/external/rbengine")
+         endif()
+-        file(GLOB_RECURSE sources CONFIGURE_DEPENDS
++        if(NOT EXISTS "${root}")
++            continue()
++        endif()
++        file(GLOB_RECURSE sources
+             "${root}/*.c" "${root}/*.cpp" "${root}/*.h" "${root}/*.hpp")
+         list(SORT sources)
+         foreach(source IN LISTS sources)
+-            # Network checkouts may have local build outputs; only their
+-            # published source/include trees participate.
+             file(RELATIVE_PATH relative "${root}" "${source}")
+             if((group STREQUAL "network" OR group STREQUAL "rollback") AND
+                NOT relative MATCHES "^(src|include)/")
+                 continue()
+             endif()
+-            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
+-            # Git's Windows CRLF conversion is not a different simulation.
+-            gbarecomp_source_digest("${source}" digest)
+-            string(APPEND identity "${group}/${relative}=${digest}\n")
++            gbarecomp_source_digest("${source}" file_digest)
++            string(APPEND identity "${group}/${relative}=${file_digest}\n")
+         endforeach()
+     endforeach()
+-    foreach(source "${engine_root}/CMakeLists.txt" "${game_root}/CMakeLists.txt")
+-        gbarecomp_source_digest("${source}" digest)
+-        string(APPEND identity "cmake=${digest}\n")
++    foreach(source "${ENGINE_ROOT}/CMakeLists.txt" "${GAME_ROOT}/CMakeLists.txt")
++        if(EXISTS "${source}")
++            gbarecomp_source_digest("${source}" file_digest)
++            string(APPEND identity "cmake=${file_digest}\n")
++        endif()
+     endforeach()
+     string(SHA256 digest "${identity}")
+-    set(header "${CMAKE_CURRENT_BINARY_DIR}/${target}-netplay/gba_netplay_build_identity.h")
+-    file(CONFIGURE OUTPUT "${header}" CONTENT
+-        "#pragma once\n#define GBARECOMP_NETPLAY_BUILD_ID \"${digest}\"\n" @ONLY)
+-    target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/${target}-netplay")
++endif()
++set(_tmp_cpp "${OUTPUT_CPP}.tmp")
++file(WRITE "${_tmp_cpp}" "extern const char* const g_gbarecomp_netplay_build_id = \"${digest}\";\n")
++execute_process(COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_tmp_cpp}" "${OUTPUT_CPP}")
++file(REMOVE "${_tmp_cpp}")
++]=] @ONLY)
++
++    if(GBARECOMP_NETPLAY_FAST_DEV_ID)
++        set(_fast_flag 1)
++    else()
++        set(_fast_flag 0)
++    endif()
++    add_custom_command(
++        OUTPUT "${_id_stamp}" "${_id_cpp}"
++        COMMAND "${CMAKE_COMMAND}"
++            "-DENGINE_ROOT=${engine_root}"
++            "-DGAME_ROOT=${game_root}"
++            "-DGENERATED_ROOT=${generated_root}"
++            "-DOUTPUT_CPP=${_id_cpp}"
++            "-DFAST_DEV_ID=${_fast_flag}"
++            -P "${_id_script}"
++        COMMENT "Updating netplay build identity"
++        VERBATIM
++    )
++    target_sources(${target} PRIVATE "${_id_cpp}")
++    target_include_directories(${target} PRIVATE "${_id_dir}")
+ endfunction()
