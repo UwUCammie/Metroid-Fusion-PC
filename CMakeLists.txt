@@ -8,6 +8,39 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Build compute optimizations:
+# - Serialize heavy links under Ninja (JOB_POOL_LINK) so 38 targets never spike RAM/swap.
+# - Auto-detect sccache/ccache when CMAKE_*_COMPILER_LAUNCHER is unset.
+# - Prefer lld on Linux/ELF when available (3-5x faster links, lower peak RAM).
+option(MF_BUILD_TESTS "Build unit and framework test targets as part of the default target" ON)
+option(MF_ENABLE_LTO "Enable LTO/IPO on runtime targets in Release builds" ON)
+option(MF_ENABLE_COMPILER_CACHE "Use sccache or ccache when available" ON)
+option(MF_USE_LLD "Use lld linker on Linux when available" ON)
+
+if(CMAKE_GENERATOR MATCHES "Ninja" AND NOT DEFINED CMAKE_JOB_POOLS)
+    set(CMAKE_JOB_POOLS "link=2")
+    set(CMAKE_JOB_POOL_LINK link)
+endif()
+
+if(MF_ENABLE_COMPILER_CACHE AND NOT CMAKE_C_COMPILER_LAUNCHER AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
+    find_program(MF_COMPILER_CACHE NAMES sccache ccache)
+    if(MF_COMPILER_CACHE)
+        set(CMAKE_C_COMPILER_LAUNCHER "${MF_COMPILER_CACHE}")
+        set(CMAKE_CXX_COMPILER_LAUNCHER "${MF_COMPILER_CACHE}")
+        message(STATUS "Compiler cache: ${MF_COMPILER_CACHE}")
+    endif()
+endif()
+
+if(MF_USE_LLD AND UNIX AND NOT APPLE
+        AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"
+        AND NOT CMAKE_EXE_LINKER_FLAGS MATCHES "-fuse-ld=")
+    find_program(MF_LLD_EXECUTABLE NAMES ld.lld lld)
+    if(MF_LLD_EXECUTABLE)
+        add_link_options(-fuse-ld=lld)
+        message(STATUS "Linker: lld (${MF_LLD_EXECUTABLE})")
+    endif()
+endif()
+
 set(GBARECOMP_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/gbarecomp" CACHE PATH "Pinned project framework")
 # The packaged runner loads both cartridge and firmware at runtime.
 set(GBARECOMP_GENERATED_BIOS_DIR "${CMAKE_CURRENT_BINARY_DIR}/no-generated-bios"
@@ -33,26 +66,29 @@ endif()
 if(TARGET multiplayer_launch_tests)
     target_link_libraries(multiplayer_launch_tests PRIVATE game_launcher_ui)
 endif()
-foreach(MF_TARGET IN ITEMS
-        armv4t_tests audio_drc_tests bus_tests codegen_shards_tests
-        codegen_tests color_lut_tests config_overlay_smoke decoder_smoke
-        diagnostic_capture_tests dma_tests function_finder_tests gpio_tests
-        heal_gate_tests interpreter_smoke irq_tests link_branch_tests
-        link_tests mod_audio_tests mod_state_tests multiplayer_launch_tests
-        multiplayer_match_peer multiplayer_netplay_peer
-        multiplayer_netplay_tests multiplayer_session_tests
-        multiplayer_view_tests ppu_smoke_tests presentation_layout_tests
-        recompile_config_tests rtc_tests save_config_tests
-        selfheal_cluster_test symbol_lookup_smoke thumb_tests timer_tests
-        touch_input_tests wireless_tests)
-    if(TARGET "${MF_TARGET}")
-        set_property(TARGET "${MF_TARGET}" PROPERTY EXCLUDE_FROM_ALL OFF)
-    endif()
-endforeach()
-unset(MF_TARGET)
+if(MF_BUILD_TESTS)
+    foreach(MF_TARGET IN ITEMS
+            armv4t_tests audio_drc_tests bus_tests codegen_shards_tests
+            codegen_tests color_lut_tests config_overlay_smoke decoder_smoke
+            diagnostic_capture_tests dma_tests function_finder_tests gpio_tests
+            heal_gate_tests interpreter_smoke irq_tests link_branch_tests
+            link_tests mod_audio_tests mod_state_tests multiplayer_launch_tests
+            multiplayer_match_peer multiplayer_netplay_peer
+            multiplayer_netplay_tests multiplayer_session_tests
+            multiplayer_view_tests ppu_smoke_tests presentation_layout_tests
+            recompile_config_tests rtc_tests save_config_tests
+            selfheal_cluster_test symbol_lookup_smoke thumb_tests timer_tests
+            touch_input_tests wireless_tests)
+        if(TARGET "${MF_TARGET}")
+            set_property(TARGET "${MF_TARGET}" PROPERTY EXCLUDE_FROM_ALL OFF)
+        endif()
+    endforeach()
+    unset(MF_TARGET)
+endif()
 
 # Optimize calls between the interpreter, scheduler, and devices in GNU release builds.
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
+if(MF_ENABLE_LTO
+        AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
         AND NOT DEFINED CMAKE_INTERPROCEDURAL_OPTIMIZATION
         AND NOT DEFINED CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE)
     include(CheckIPOSupported)
