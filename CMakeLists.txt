@@ -33,7 +33,8 @@ endif()
 if(TARGET multiplayer_launch_tests)
     target_link_libraries(multiplayer_launch_tests PRIVATE game_launcher_ui)
 endif()
-foreach(MF_TARGET IN ITEMS
+option(MF_BUILD_FRAMEWORK_TESTS "Include gbarecomp unit tests in default all target" OFF)
+set(_MF_FRAMEWORK_TEST_TARGETS
         armv4t_tests audio_drc_tests bus_tests codegen_shards_tests
         codegen_tests color_lut_tests config_overlay_smoke decoder_smoke
         diagnostic_capture_tests dma_tests function_finder_tests gpio_tests
@@ -45,8 +46,13 @@ foreach(MF_TARGET IN ITEMS
         recompile_config_tests rtc_tests save_config_tests
         selfheal_cluster_test symbol_lookup_smoke thumb_tests timer_tests
         touch_input_tests wireless_tests)
+set(_MF_ALL_TEST_TARGETS)
+foreach(MF_TARGET IN LISTS _MF_FRAMEWORK_TEST_TARGETS)
     if(TARGET "${MF_TARGET}")
-        set_property(TARGET "${MF_TARGET}" PROPERTY EXCLUDE_FROM_ALL OFF)
+        list(APPEND _MF_ALL_TEST_TARGETS "${MF_TARGET}")
+        if(MF_BUILD_FRAMEWORK_TESTS)
+            set_property(TARGET "${MF_TARGET}" PROPERTY EXCLUDE_FROM_ALL OFF)
+        endif()
     endif()
 endforeach()
 unset(MF_TARGET)
@@ -67,14 +73,38 @@ get_target_property(RUNTIME_DEFINES gbarecomp_runtime COMPILE_DEFINITIONS)
 list(FILTER RUNTIME_DEFINES EXCLUDE REGEX "^GBARECOMP_SRC_DIR=")
 set_property(TARGET gbarecomp_runtime PROPERTY COMPILE_DEFINITIONS ${RUNTIME_DEFINES} GBARECOMP_SRC_DIR="gbarecomp")
 
-add_executable(MetroidFusionRecomp src/main.cpp src/mf_solo.cpp src/mf_widescreen.cpp
-    src/mf_quit.cpp src/mf_skin.cpp src/mf_music_playback.cpp src/mf_sax.cpp
-    src/mf_fast_load.cpp src/mf_beta_hud.cpp src/mf_tracker.cpp src/mf_audio_levels.cpp src/mf_replay.cpp
-    src/mf_extras.cpp src/mf_radar.cpp src/mf_infection.cpp src/mf_difficulty.cpp
-    src/mf_difficulty_select.cpp src/mf_language.cpp src/mf_qol.cpp src/mf_lighting.cpp
+# Test-only guest-RAM writes over --tcp. Never enable for release builds.
+option(MF_DEV_TOOLS "Development TCP commands (never ship)" OFF)
+
+# Shared Metroid Fusion game-core library compiled once and linked by
+# MetroidFusionRecomp, mf_skin_tests, and mf_coop_features_test. Kept STATIC
+# so tests that stub individual subsystems (e.g. mf_skin_tests) only pull in
+# the archive members they need without duplicate symbol collisions.
+add_library(mf_game_core STATIC
+    src/mf_solo.cpp src/mf_widescreen.cpp src/mf_quit.cpp src/mf_skin.cpp
+    src/mf_music_playback.cpp src/mf_sax.cpp src/mf_fast_load.cpp
+    src/mf_beta_hud.cpp src/mf_tracker.cpp src/mf_audio_levels.cpp
+    src/mf_replay.cpp src/mf_extras.cpp src/mf_radar.cpp src/mf_infection.cpp
+    src/mf_difficulty.cpp src/mf_difficulty_select.cpp src/mf_language.cpp
+    src/mf_qol.cpp src/mf_lighting.cpp src/mf_zoom.cpp)
+if(GBARECOMP_NETPLAY)
+    target_sources(mf_game_core PRIVATE src/mf_coop.cpp)
+endif()
+if(MF_DEV_TOOLS)
+    target_compile_definitions(mf_game_core PRIVATE MF_DEV_TOOLS=1)
+endif()
+target_include_directories(mf_game_core PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${RECOMP_UI_ROOT}/src"
+    "${RECOMP_UI_ROOT}/src/common"
+    "${GBARECOMP_ROOT}/src/runtime"
+    "${GBARECOMP_ROOT}/src/gba"
+    "${GBARECOMP_ROOT}/src/armv4t"
+    ${SDL2_INCLUDE_DIR})
+
+add_executable(MetroidFusionRecomp src/main.cpp
+    src/mf_hd_pack.cpp src/lodepng.cpp
     "${GBARECOMP_ROOT}/tools/bios_smoke/dispatch_stub.cpp")
-target_sources(MetroidFusionRecomp PRIVATE src/mf_hd_pack.cpp src/lodepng.cpp)
-target_sources(MetroidFusionRecomp PRIVATE src/mf_zoom.cpp)
 if(WIN32)
     target_sources(MetroidFusionRecomp PRIVATE src/app.rc)
     set_source_files_properties(src/app.rc PROPERTIES
@@ -96,18 +126,13 @@ if(WIN32 AND MF_BUILTIN_SAX_PACK AND EXISTS "${MF_BUILTIN_SAX_PACK}")
     set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/mf_builtin_sax.rc" PROPERTIES
         OBJECT_DEPENDS "${MF_BUILTIN_SAX_PACK}")
 endif()
-# Test-only guest-RAM writes over --tcp. Never enable for release builds.
-option(MF_DEV_TOOLS "Development TCP commands (never ship)" OFF)
 if(MF_DEV_TOOLS)
     target_sources(MetroidFusionRecomp PRIVATE src/mf_dev_tools.cpp)
     target_compile_definitions(MetroidFusionRecomp PRIVATE MF_DEV_TOOLS=1)
 endif()
 target_include_directories(MetroidFusionRecomp PRIVATE "${RECOMP_UI_ROOT}/src/common")
 target_include_directories(MetroidFusionRecomp PRIVATE "${GBARECOMP_ROOT}/src/runtime" "${GBARECOMP_ROOT}/src/armv4t")
-target_link_gbarecomp_runtime_stack(MetroidFusionRecomp)
 if(GBARECOMP_NETPLAY)
-    target_sources(MetroidFusionRecomp PRIVATE src/mf_coop.cpp)
-    target_link_libraries(MetroidFusionRecomp PRIVATE gbarecomp_netplay)
     gbarecomp_target_netplay_identity(MetroidFusionRecomp "${CMAKE_CURRENT_SOURCE_DIR}"
         "${CMAKE_CURRENT_BINARY_DIR}/no-generated-cartridge")
     set_property(SOURCE src/main.cpp APPEND PROPERTY COMPILE_DEFINITIONS GBAGAME_NETPLAY=1)
@@ -133,7 +158,14 @@ recomp_target_launcher_netplay(game_launcher_ui)
 target_include_directories(game_launcher_ui PRIVATE "${GBARECOMP_ROOT}/external/recomp-net/include")
 target_include_directories(game_launcher_ui PRIVATE ${SDL2_INCLUDE_DIR})
 target_link_libraries(game_launcher_ui PUBLIC ${SDL2_LIBRARY})
-target_link_libraries(MetroidFusionRecomp PRIVATE game_launcher_ui)
+target_link_libraries(mf_game_core PRIVATE
+    gbarecomp_armv4t gbarecomp_gba gbarecomp_runtime game_launcher_ui)
+if(GBARECOMP_NETPLAY)
+    target_link_libraries(mf_game_core PRIVATE gbarecomp_netplay)
+    target_link_gbarecomp_runtime_stack(MetroidFusionRecomp mf_game_core game_launcher_ui gbarecomp_netplay)
+else()
+    target_link_gbarecomp_runtime_stack(MetroidFusionRecomp mf_game_core game_launcher_ui)
+endif()
 recomp_stage_launcher_assets(MetroidFusionRecomp CONSOLE gba)
 # The game's own X-parasite brand mark replaces recomp-ui's generic SNES mark.
 # Runs after the shared staging above so copy_if_different keeps this one.
@@ -230,27 +262,32 @@ endif()
 install(TARGETS MetroidFusionRecomp RUNTIME DESTINATION .)
 
 if(GBARECOMP_NETPLAY)
-    add_executable(mf_skin_tests tests/mf_skin_test.cpp src/mf_skin.cpp src/mf_beta_hud.cpp
-        src/mf_coop.cpp src/mf_quit.cpp src/mf_music_playback.cpp
+    add_executable(mf_skin_tests tests/mf_skin_test.cpp
         "${GBARECOMP_ROOT}/tools/bios_smoke/dispatch_stub.cpp")
     target_include_directories(mf_skin_tests PRIVATE src
         "${GBARECOMP_ROOT}/src/runtime" "${GBARECOMP_ROOT}/src/armv4t")
-    target_link_gbarecomp_runtime_stack(mf_skin_tests game_launcher_ui)
-    target_link_libraries(mf_skin_tests PRIVATE gbarecomp_netplay)
+    target_link_gbarecomp_runtime_stack(mf_skin_tests mf_game_core game_launcher_ui gbarecomp_netplay)
     add_test(NAME mf_skin_tests COMMAND mf_skin_tests)
 
-    add_executable(mf_coop_features_test tests/mf_coop_features_test.cpp src/mf_skin.cpp
-        src/mf_beta_hud.cpp src/mf_coop.cpp src/mf_quit.cpp src/mf_music_playback.cpp
-        src/mf_widescreen.cpp src/mf_solo.cpp src/mf_sax.cpp src/mf_fast_load.cpp
-        src/mf_tracker.cpp src/mf_audio_levels.cpp src/mf_replay.cpp src/mf_extras.cpp src/mf_radar.cpp
-        src/mf_infection.cpp src/mf_difficulty.cpp src/mf_difficulty_select.cpp src/mf_language.cpp
-        src/mf_qol.cpp src/mf_lighting.cpp src/mf_zoom.cpp "${GBARECOMP_ROOT}/tools/bios_smoke/dispatch_stub.cpp")
+    add_executable(mf_coop_features_test tests/mf_coop_features_test.cpp
+        "${GBARECOMP_ROOT}/tools/bios_smoke/dispatch_stub.cpp")
     target_include_directories(mf_coop_features_test PRIVATE src
         "${GBARECOMP_ROOT}/src/runtime" "${GBARECOMP_ROOT}/src/armv4t"
         "${RECOMP_UI_ROOT}/src")
     # gbarecomp_netplay calls back into the runtime UI (in-game menu), so it
     # goes inside the runtime stack's link group with the launcher UI.
-    target_link_gbarecomp_runtime_stack(mf_coop_features_test game_launcher_ui gbarecomp_netplay)
+    target_link_gbarecomp_runtime_stack(mf_coop_features_test mf_game_core game_launcher_ui gbarecomp_netplay)
     add_test(NAME mf_coop_features_test COMMAND mf_coop_features_test
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
+
+foreach(MF_GAME_TEST IN ITEMS
+        launcher_contract mf_sprites_test mf_music_playback_test
+        mf_widescreen_tests mf_sax_tests mf_quit_tests
+        mf_skin_tests mf_coop_features_test)
+    if(TARGET "${MF_GAME_TEST}")
+        list(APPEND _MF_ALL_TEST_TARGETS "${MF_GAME_TEST}")
+    endif()
+endforeach()
+unset(MF_GAME_TEST)
+add_custom_target(all_tests DEPENDS ${_MF_ALL_TEST_TARGETS})
