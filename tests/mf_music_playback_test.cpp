@@ -396,6 +396,35 @@ int main(int argc, char** argv) {
         }
     }
 
+    // 13. Pause suspension: opening the pause menu suspends the playing
+    //     track (TrackState bit 0, DecreaseMusicVolume) and closing it
+    //     resumes the same track mid-song with no new InitTrack. The
+    //     replacement must go silent while suspended and continue where
+    //     it left off afterwards - not release to a tail that keeps
+    //     playing under the pause screen and restart from the top on
+    //     resume (the minor-item jingle repeating when pausing before
+    //     it finishes).
+    {
+        stop(0);  // title loop from segment 11: silence everything first
+        for (int i = 0; i < 40; ++i) frame();
+        play(1, kPopup);
+        const int total = audible_frames(60 * 10);
+        CHECK(total > 10);
+        stop(1);
+        for (int i = 0; i < 40; ++i) frame();  // let the tail finish
+
+        play(1, kPopup);
+        const int played = frames_until_audio(60) + total / 3;
+        for (int i = 0; i < played; ++i) frame();
+        w8(kPlayerTrack[1] + 0x1E, 1);  // suspended, as on pause
+        for (int i = 0; i < 20; ++i) CHECK(frame() == 0);
+        w8(kPlayerTrack[1] + 0x1E, 0);  // resumed mid-song
+        const int rest = audible_frames(60 * 10);
+        std::printf("popup suspend: total=%d played=%d rest=%d\n", total, played, rest);
+        CHECK(rest > 0 && rest <= total - played + 3);
+        stop(1);
+    }
+
     if (g_failures) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;

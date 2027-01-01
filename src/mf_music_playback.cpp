@@ -35,6 +35,12 @@
 // after the cartridge sound has finished. Decoding runs on a worker thread and
 // all configured files are pre-decoded on the first mix call.
 //
+// A track the cartridge suspends (TrackState bit 0: the pause menu lowers and
+// suspends the music players, jingles suspend what they interrupt) keeps its
+// header and resumes mid-song with no new InitTrack, so its replacement voice
+// is parked while suspended - silent, cursor frozen - and carries on where it
+// left off afterwards instead of restarting over its own tail.
+//
 // Jingles that hand back to the room music (item pickup, objective complete)
 // are queued so the game restores the music when the cartridge jingle reaches
 // its end command (0xB6). A shorter replacement would otherwise leave silence
@@ -452,6 +458,7 @@ struct Voice {
     double loop_end = 0.0;
     bool loop = false;
     bool waiting = false;   // decode still pending
+    bool suspended = false; // guest track suspended (pause): parked, resumes mid-song
     bool finished = false;  // one-shot reached its end
     bool releasing = false; // fading out after the cartridge stopped a loop
 
@@ -660,6 +667,7 @@ bool resolve_voice(Voice& v) {
 
 // Hands a voice over to the tail list: one-shots finish, loops fade out.
 void release_voice(Voice& v) {
+    v.suspended = false;  // a released voice plays out, suspended or not
     if (v.active() && !v.waiting && v.song && !v.finished) {
         if (v.loop) v.releasing = true;
         if (g_tails.size() >= kMaxTails) g_tails.erase(g_tails.begin());
@@ -670,6 +678,7 @@ void release_voice(Voice& v) {
 
 // Mixes a voice; returns false once it has nothing more to play.
 bool mix_voice(Voice& v, int16_t* samples, std::size_t frames) {
+    if (v.suspended) return true;  // parked while the guest track is suspended
     if (v.waiting) return true;
     if (v.finished || !v.song || v.song->pcm.empty()) return false;
     const std::vector<int16_t>& pcm = v.song->pcm;
@@ -745,6 +754,7 @@ void update_from_guest(bool mutate_guest) {
         const uint8_t flags = bus_read_u8(track + kTrackFlags);
         const uint8_t state = bus_read_u8(track + kTrackState);
         const uint32_t header = bus_read_u32(track + kTrackHeader);
+        const bool suspended = (flags & kFlagPlaying) && (state & 1) && in_rom(header);
         const bool playing = (flags & kFlagPlaying) && !(state & 1) && in_rom(header);
         const bool restarted = playing && consume_start(track, header);
         const uint8_t restore =
@@ -756,6 +766,31 @@ void update_from_guest(bool mutate_guest) {
         const char* path = id >= 0 ? mf_music_track_path(id) : nullptr;
         const bool replaced = path && path[0];
         Voice& v = player.voice;
+
+        if (suspended) {
+            // The cartridge suspended this track (the pause menu via
+            // DecreaseMusicVolume, or a jingle interruption): it keeps
+            // its header and script cursor and resumes mid-song with no
+            // new InitTrack. Park our voice for the duration instead of
+            // releasing it to the tails (where it would keep playing
+            // under the pause screen) and restarting it from the top on
+            // resume.
+            const int sid = resolve_sound(p, header);
+            const char* spath = sid >= 0 ? mf_music_track_path(sid) : nullptr;
+            if (spath && spath[0] && v.id == sid && v.path == spath) {
+                v.suspended = true;
+                continue;
+            }
+            // A different (or unreplaced) sound is suspended: drop any
+            // voice we were playing for this player, as for a stop.
+            if (v.active()) release_voice(v);
+            if (player.muted) {
+                if (mutate_guest) set_player_scale(track, restore);
+                player.muted = false;
+            }
+            continue;
+        }
+        if (v.suspended) v.suspended = false;  // resumed: carry on the same voice
 
         if (!replaced) {
             if (v.active()) release_voice(v);
