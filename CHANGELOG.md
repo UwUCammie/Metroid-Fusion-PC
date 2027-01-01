@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed custom-music replacements restarting when pausing during a jingle.** Opening the pause menu suspends the playing music track and closing it resumes the same track mid-song; the replacement overlay mistook the suspension for the sound ending, released the voice to a tail (audible under the pause screen) and restarted it from the top on resume — so pausing before a minor-item jingle finished made it repeat and overlap itself. Suspended tracks now park their replacement voice (silent, cursor frozen) and carry on where they left off.
+
 ## 1.3.22 — 2026-12-15
 
 - **Fixed co-op crash in widescreen with Lighting enabled & hardened partner projectile composition.** In widescreen co-op (`16:9` / `Stretch to window`), the netplay runner passed the native `240×160` PPU's OBJ-ID capture buffer into `mf_lighting_overlay` for `284×160` / `304×160` frames, causing a 7–10 KiB heap buffer overread when lighting was enabled (Subtle, Moody, or Retro). `GbaNetplayPresentation` now captures and exposes full-width OBJ-IDs matching the widescreen surface, `activate_timeline` preserves capture state across rollbacks, and co-op projectile/OAM/tile readers use 64-bit ROM bounds and full 16-bit OAM counts.
